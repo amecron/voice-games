@@ -327,7 +327,7 @@ class OllamaLLM:
         base_url: str = DEFAULT_BASE_URL,
         model: str = DEFAULT_MODEL,
         timeout: float = 20.0,
-        keep_alive="10m",
+        keep_alive="3m",
         log=None,
         num_ctx: int = 4096,
     ):

@@ -62,12 +62,12 @@ DEFAULT_SETTINGS = {
     "use_gigaam": True,
     "gigaam_model": "v3_rnnt",
     "gigaam_device": "cpu",
-    "gigaam_idle_unload_sec": 300,
+    "gigaam_idle_unload_sec": 45,
     "use_llm": True,
     "ollama_url": "http://127.0.0.1:11434",
     "ollama_model": "qwen3:4b-instruct-2507-q4_K_M",
     "ollama_timeout_sec": 20,
-    "ollama_keep_alive": "10m",
+    "ollama_keep_alive": "3m",
     "ollama_autostart": True,
     "tts_engine": "auto",
     "tts_voice": "baya",
@@ -5319,7 +5319,7 @@ class GigaAmClient:
             [sys.executable, "-u", str(self.worker_path)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr_target,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
-            cwd=str(BASE_DIR), creationflags=flags,
+            cwd=str(BASE_DIR), creationflags=flags, env=env,
         )
         self._queue = queue.Queue()
         threading.Thread(target=self._read_loop, args=(self.proc, self._queue), daemon=True).start()
@@ -6215,7 +6215,7 @@ def main(argv=None):
             client = llm_ollama.OllamaLLM(
                 base_url=base_url, model=model_name,
                 timeout=float(settings.get("ollama_timeout_sec", 20)),
-                keep_alive=settings.get("ollama_keep_alive", "10m"), log=log,
+                keep_alive=settings.get("ollama_keep_alive", "3m"), log=log,
             )
             if client.available():
                 processor.llm = client

@@ -1010,11 +1010,11 @@ class VoiceGamesApp:
 
     def _build_ui(self):
         self._build_top_bar()
-        self._build_log_panel()
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(side="top", fill="both", expand=True, padx=12, pady=(10, 8))
         self._build_games_tab()
         self._build_settings_tab()
+        self._build_log_tab()
 
     def _build_top_bar(self):
         top = tk.Frame(self.root, bg=CARD)
@@ -1043,19 +1043,16 @@ class VoiceGamesApp:
 
         tk.Frame(self.root, bg=BORDER, height=1).pack(side="top", fill="x")
 
-    def _build_log_panel(self):
-        panel = tk.Frame(self.root, bg=LOG_BG)
-        panel.pack(side="bottom", fill="x")
-        header = tk.Frame(panel, bg=LOG_HEADER_BG)
-        header.pack(fill="x")
-        tk.Label(
-            header, text="ЖУРНАЛ ПРОСЛУШИВАНИЯ", bg=LOG_HEADER_BG, fg=TEXT_MUTED,
-            font=(FONT, 8, "bold"), anchor="w", padx=12, pady=4,
-        ).pack(side="left")
+    def _build_log_tab(self):
+        tab = ttk.Frame(self.notebook, style="TFrame", padding=(12, 10, 12, 10))
+        self.notebook.add(tab, text="Журнал прослушивания")
+        self.log_tab = tab
+        panel = tk.Frame(tab, bg=LOG_BG, highlightbackground=BORDER, highlightthickness=1)
+        panel.pack(fill="both", expand=True)
         body = tk.Frame(panel, bg=LOG_BG)
-        body.pack(fill="x")
+        body.pack(fill="both", expand=True)
         self.log_text = tk.Text(
-            body, height=7, bg=LOG_BG, fg=LOG_FG, insertbackground=LOG_FG, font=(MONO, 9),
+            body, height=24, bg=LOG_BG, fg=LOG_FG, insertbackground=LOG_FG, font=(MONO, 9),
             relief="flat", bd=0, wrap="word", state="disabled", padx=10, pady=6,
             selectbackground=SELECT_BG, selectforeground=SELECT_FG,
             inactiveselectbackground="#243454", highlightthickness=0,
