@@ -1,0 +1,11 @@
+vosk>=0.3.45
+sounddevice>=0.5.6
+psutil>=7.2.2
+numpy>=2.5.5
+torch>=2.5.1
+torchaudio>=2.5.1
+soundfile>=0.14.0
+einops>=0.8.2
+silero==0.5.5
+scipy>=1.18.1
+gigaam @ git+https://github.com/salute-developers/GigaAM.git
