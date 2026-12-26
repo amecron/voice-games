@@ -1,0 +1,22 @@
+# Виртуальные окружения и зависимости
+.venv/
+.venv_voiceclone/
+__pycache__/
+*.py[cod]
+
+# Модели и локальные инструменты (входят в портативный zip / скачиваются отдельно)
+models/
+tools/
+
+# Портативные архивы и результаты сборки
+*.zip
+portable_build/
+
+# Личные данные и журналы
+games.json
+history.json
+*.log
+
+# Системное
+Thumbs.db
+desktop.ini
