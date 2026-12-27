@@ -1013,6 +1013,7 @@ class VoiceGamesApp:
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(side="top", fill="both", expand=True, padx=12, pady=(10, 8))
         self._build_games_tab()
+        self._build_activities_tab()
         self._build_settings_tab()
         self._build_log_tab()
 
@@ -1277,6 +1278,455 @@ class VoiceGamesApp:
             style="Muted.TLabel", wraplength=420, justify="left",
         ).pack(anchor="w", pady=(8, 0))
 
+    # ------------------------------------------------------------- активности
+
+    def _activity_default_map(self):
+        if vg is not None:
+            try:
+                return vg.default_activities()
+            except Exception:  # noqa: BLE001
+                pass
+        return {}
+
+    def _activities_map(self):
+        if not isinstance(self.data.get("activities"), dict):
+            self.data["activities"] = self._activity_default_map()
+        if not isinstance(self.data.get("activities"), dict):
+            self.data["activities"] = {}
+        return self.data["activities"]
+
+    def _custom_apps_map(self):
+        if not isinstance(self.data.get("apps"), dict):
+            self.data["apps"] = {}
+        return self.data["apps"]
+
+    def _gui_app_catalog(self):
+        custom = self._custom_apps_map()
+        if vg is not None:
+            try:
+                return vg.build_app_catalog(custom)
+            except Exception:  # noqa: BLE001
+                pass
+        return {}
+
+    def _set_act_hint(self, text):
+        try:
+            self.act_hint_label.configure(text=text)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _build_activities_tab(self):
+        tab = ttk.Frame(self.notebook, style="TFrame")
+        self.notebook.add(tab, text="Активности")
+        self.activities_tab = tab
+        outer = ScrollableFrame(
+            tab, bg=BG, frame_style="TFrame", inner_style="TFrame", padding=(10, 10, 10, 4),
+        )
+        outer.pack(fill="both", expand=True)
+        inner = outer.inner
+        inner.columnconfigure(0, weight=0, minsize=380)
+        inner.columnconfigure(1, weight=1, minsize=440)
+
+        left_card, left = make_card(inner, pad_x=14, pad_y=12)
+        left_card.grid(row=0, column=0, sticky="ns", padx=(0, 8), pady=(0, 6))
+        ttk.Label(left, text="Виды деятельности", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 4))
+        ttk.Label(
+            left,
+            text="Скажите «давай работать», «давай рисовать», «давай писать» — программа закроет игры, "
+                 "откроет выбранные приложения и включит музыку. Чтобы завершить, скажем «заверши работу».",
+            style="Muted.TLabel", wraplength=330, justify="left",
+        ).pack(anchor="w", pady=(0, 8))
+        box = ttk.Frame(left, style="Card.TFrame")
+        box.pack(fill="x", expand=False)
+        self.activity_tree = ttk.Treeview(
+            box, columns=("title", "aliases", "apps"), show="headings",
+            selectmode="browse", height=8,
+        )
+        self.activity_tree.heading("title", text="Название", anchor="w")
+        self.activity_tree.heading("aliases", text="Фразы", anchor="w")
+        self.activity_tree.heading("apps", text="Программ", anchor="center")
+        self.activity_tree.column("title", width=110, anchor="w", stretch=False)
+        self.activity_tree.column("aliases", width=150, anchor="w")
+        self.activity_tree.column("apps", width=62, anchor="center", stretch=False)
+        tree_sb = ttk.Scrollbar(box, orient="vertical", command=self.activity_tree.yview, style="Vertical.TScrollbar")
+        self.activity_tree.configure(yscrollcommand=tree_sb.set)
+        self.activity_tree.pack(side="left", fill="both", expand=True)
+        tree_sb.pack(side="right", fill="y")
+        self.activity_tree.bind("<<TreeviewSelect>>", self._on_activity_select)
+        btns = tk.Frame(left, bg=CARD)
+        btns.pack(fill="x", pady=(10, 0))
+        btns.columnconfigure(0, weight=1)
+        btns.columnconfigure(1, weight=1)
+        ttk.Button(btns, text="Новая", command=self._new_activity, style="Accent.TButton").grid(
+            row=0, column=0, sticky="ew", padx=(0, 4),
+        )
+        ttk.Button(btns, text="Удалить", command=self._delete_activity).grid(
+            row=0, column=1, sticky="ew", padx=(4, 0),
+        )
+
+        right_card, right = make_card(inner, pad_x=14, pad_y=12)
+        right_card.grid(row=0, column=1, sticky="nsew", pady=(0, 6))
+        ttk.Label(right, text="Настройка вида деятельности", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 8))
+
+        self.var_act_title = tk.StringVar()
+        self.var_act_aliases = tk.StringVar()
+        self.var_act_close_games = tk.BooleanVar(value=True)
+        self.var_act_play_music = tk.BooleanVar(value=False)
+        self.var_act_app_title = tk.StringVar()
+        self.var_act_app_path = tk.StringVar()
+        self.var_act_custom_app = tk.StringVar()
+        self.act_app_vars = {}
+        self.custom_app_label_to_id = {}
+        self.editing_activity = None
+        self._act_tree_guard = False
+
+        form = ttk.Frame(right, style="Card.TFrame")
+        form.pack(fill="x")
+        form.columnconfigure(1, weight=1)
+        ttk.Label(form, text="Название", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+        self.act_title_entry = ttk.Entry(form, textvariable=self.var_act_title)
+        self.act_title_entry.grid(row=0, column=1, sticky="ew", padx=(10, 0), pady=4)
+        ttk.Label(form, text="Фразы для голоса", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        self.act_aliases_entry = ttk.Entry(form, textvariable=self.var_act_aliases)
+        self.act_aliases_entry.grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=4)
+        ttk.Label(
+            right,
+            text="Через запятую — любая команда-фраза: «работа», «за работу», «поработать».",
+            style="Muted.TLabel", wraplength=440, justify="left",
+        ).pack(anchor="w", pady=(0, 8))
+
+        ttk.Label(right, text="Программы", style="CardTitle.TLabel").pack(anchor="w", pady=(6, 6))
+        apps_box = tk.Frame(right, bg=CARD)
+        apps_box.pack(fill="x")
+        self.act_apps_canvas = tk.Canvas(
+            apps_box, bg=CARD, highlightthickness=0, bd=0, height=170, borderwidth=0,
+        )
+        apps_scrollbar = ttk.Scrollbar(apps_box, orient="vertical", command=self.act_apps_canvas.yview, style="Vertical.TScrollbar")
+        self.act_apps_canvas.configure(yscrollcommand=apps_scrollbar.set)
+        self.act_apps_inner = tk.Frame(self.act_apps_canvas, bg=CARD)
+        self.act_apps_win = self.act_apps_canvas.create_window((0, 0), window=self.act_apps_inner, anchor="nw")
+        self.act_apps_canvas.bind("<Configure>", self._on_act_apps_canvas_resize)
+        self.act_apps_inner.bind("<Configure>", self._on_act_apps_inner_configure)
+        self.act_apps_canvas.pack(side="left", fill="x", expand=True)
+        apps_scrollbar.pack(side="right", fill="y")
+
+        custom_add_row = ttk.Frame(right, style="Card.TFrame")
+        custom_add_row.pack(fill="x", pady=(8, 0))
+        ttk.Label(custom_add_row, text="Своя программа:", style="Card.TLabel").pack(side="left")
+        ttk.Entry(custom_add_row, textvariable=self.var_act_app_title, width=14).pack(side="left", padx=(6, 6))
+        ttk.Entry(custom_add_row, textvariable=self.var_act_app_path).pack(side="left", fill="x", expand=True)
+        ttk.Button(custom_add_row, text="Обзор…", command=self._pick_app_exe).pack(side="left", padx=(6, 0))
+        ttk.Button(custom_add_row, text="Добавить", command=self._add_custom_app, style="Accent.TButton").pack(side="left", padx=(6, 0))
+
+        custom_row = ttk.Frame(right, style="Card.TFrame")
+        custom_row.pack(fill="x", pady=(8, 0))
+        ttk.Label(custom_row, text="Свои программы:", style="Card.TLabel").pack(side="left")
+        self.act_custom_combo = ttk.Combobox(custom_row, textvariable=self.var_act_custom_app, state="readonly", width=32)
+        self.act_custom_combo.pack(side="left", padx=(8, 8))
+        ttk.Button(custom_row, text="Удалить", command=self._remove_custom_app).pack(side="left")
+
+        self.var_act_close_games.set(True)
+        ttk.Checkbutton(
+            right, text="Закрывать запущенные игры", variable=self.var_act_close_games, style="Card.TCheckbutton",
+        ).pack(anchor="w", pady=(12, 2))
+        ttk.Checkbutton(
+            right, text="Включать музыку в фоне", variable=self.var_act_play_music, style="Card.TCheckbutton",
+        ).pack(anchor="w", pady=(2, 8))
+        self.btn_save_activity = ttk.Button(
+            right, text="Сохранить деятельность", style="Accent.TButton", command=self._save_activity,
+        )
+        self.btn_save_activity.pack(anchor="w", pady=(4, 0))
+        self.act_hint_label = ttk.Label(right, text="", style="Muted.TLabel", wraplength=440, justify="left")
+        self.act_hint_label.pack(anchor="w", pady=(8, 0))
+
+    def _on_act_apps_canvas_resize(self, event):
+        try:
+            self.act_apps_canvas.itemconfigure(self.act_apps_win, width=event.width)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_act_apps_inner_configure(self, _event=None):
+        try:
+            self.act_apps_canvas.configure(scrollregion=self.act_apps_canvas.bbox("all"))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _refresh_activities_tree(self, select_id=None):
+        self._act_tree_guard = True
+        try:
+            self.activity_tree.delete(*self.activity_tree.get_children())
+            acts = self._activities_map()
+            target = (
+                select_id if select_id in acts
+                else (self.editing_activity if self.editing_activity in acts else next(iter(acts), None))
+            )
+            for aid, act in acts.items():
+                aliases = ", ".join(act.get("aliases") or [])
+                if len(aliases) > 64:
+                    aliases = aliases[:61] + "…"
+                self.activity_tree.insert(
+                    "", "end", iid=aid,
+                    values=(act.get("title") or aid, aliases, len(act.get("apps") or [])),
+                )
+            if target and self.activity_tree.exists(target):
+                self.activity_tree.selection_set(target)
+                self.activity_tree.focus(target)
+        finally:
+            self._act_tree_guard = False
+        if target:
+            self._load_activity_into_form(target)
+        else:
+            self._blank_activity_form()
+
+    def _load_activity_into_form(self, aid):
+        acts = self._activities_map()
+        act = acts.get(aid)
+        if not isinstance(act, dict):
+            return
+        self.editing_activity = aid
+        self.var_act_title.set(act.get("title") or aid)
+        self.var_act_aliases.set(", ".join(act.get("aliases") or []))
+        self.var_act_close_games.set(bool(act.get("close_games")))
+        self.var_act_play_music.set(bool(act.get("play_music")))
+        self._rebuild_activity_app_checks(selected=act.get("apps") or [])
+        self._set_act_hint("")
+
+    def _blank_activity_form(self):
+        self.editing_activity = None
+        self.var_act_title.set("")
+        self.var_act_aliases.set("")
+        self.var_act_close_games.set(False)
+        self.var_act_play_music.set(False)
+        for _app_id, var in list(self.act_app_vars.items()):
+            var.set(False)
+        self._refresh_custom_apps_combo()
+        self._set_act_hint("Список пуст — создайте новую деятельность кнопкой «Новая».")
+
+    def _on_activity_select(self, _event=None):
+        if self._act_tree_guard:
+            return
+        selection = self.activity_tree.selection()
+        if not selection:
+            return
+        aid = selection[0]
+        if aid == self.editing_activity:
+            return
+        acts = self._activities_map()
+        if aid in acts:
+            self._load_activity_into_form(aid)
+
+    def _rebuild_activity_app_checks(self, selected=None):
+        if selected is None:
+            selected = [aid for aid, var in self.act_app_vars.items() if var.get()]
+        selected = set(selected)
+        for widget in self.act_apps_inner.winfo_children():
+            widget.destroy()
+        self.act_app_vars = {}
+        catalog = self._gui_app_catalog()
+        for app_id, app in catalog.items():
+            var = tk.BooleanVar(value=app_id in selected)
+            var.trace_add("write", lambda *_: self._on_act_apps_changed())
+            self.act_app_vars[app_id] = var
+            title = app.get("title") or app_id
+            status = "" if app.get("installed") else " — не установлена"
+            custom = " (своя)" if app.get("custom") else ""
+            ttk.Checkbutton(
+                self.act_apps_inner, text=f"{title}{custom}{status}", variable=var, style="Card.TCheckbutton",
+            ).pack(anchor="w", padx=2, pady=1)
+        self.act_apps_inner.update_idletasks()
+        self.act_apps_canvas.configure(scrollregion=self.act_apps_canvas.bbox("all"))
+        self._refresh_custom_apps_combo()
+
+    def _on_act_apps_changed(self):
+        self._set_act_hint("Есть изменения — нажмите «Сохранить деятельность».")
+
+    def _refresh_custom_apps_combo(self):
+        custom = self._custom_apps_map()
+        labels = []
+        self.custom_app_label_to_id = {}
+        for aid, raw in custom.items():
+            if not isinstance(raw, dict):
+                continue
+            title = str(raw.get("title") or aid)
+            labels.append(title)
+            self.custom_app_label_to_id[title] = aid
+        self.act_custom_combo.configure(values=labels)
+        current = str(self.var_act_custom_app.get())
+        if current not in labels:
+            self.var_act_custom_app.set(labels[0] if labels else "")
+
+    def _pick_app_exe(self):
+        path = filedialog.askopenfilename(
+            parent=self.root, title="Выберите программу (.exe)",
+            filetypes=[("Программы", "*.exe"), ("Все файлы", "*.*")],
+        )
+        if not path:
+            return
+        self.var_act_app_path.set(path)
+        if not str(self.var_act_app_title.get()).strip():
+            self.var_act_app_title.set(Path(path).stem)
+
+    def _selected_activity_app_ids(self):
+        return [app_id for app_id, var in self.act_app_vars.items() if var.get()]
+
+    def _add_custom_app(self):
+        title = str(self.var_act_app_title.get()).strip()
+        target = str(self.var_act_app_path.get()).strip().strip('"')
+        if not target:
+            messagebox.showerror("Активности", "Укажите путь к программе (.exe) — нажмите «Обзор…».", parent=self.root)
+            return
+        file_path = Path(target)
+        if not file_path.is_file():
+            messagebox.showerror("Активности", f"Файл не найден:\n{target}", parent=self.root)
+            return
+        custom = self._custom_apps_map()
+        for existing_id, raw in custom.items():
+            if isinstance(raw, dict) and str(raw.get("target") or "").lower() == target.lower():
+                selected = set(self._selected_activity_app_ids())
+                selected.add(existing_id)
+                self._rebuild_activity_app_checks(selected=selected)
+                self._set_act_hint(f"Программа «{(raw or {}).get('title') or existing_id}» уже есть — отмечена.")
+                return
+        if not title:
+            title = file_path.stem
+            self.var_act_app_title.set(title)
+        n = 1
+        while f"custom_app_{n}" in custom:
+            n += 1
+        aid = f"custom_app_{n}"
+        custom[aid] = {
+            "title": title,
+            "target": target,
+            "args": [],
+            "workdir": str(file_path.parent),
+            "processes": [file_path.name],
+        }
+        if not self._save_data():
+            custom.pop(aid, None)
+            return
+        selected = set(self._selected_activity_app_ids())
+        selected.add(aid)
+        self.var_act_app_title.set("")
+        self.var_act_app_path.set("")
+        self._rebuild_activity_app_checks(selected=selected)
+        self._set_act_hint(f"Программа «{title}» добавлена в каталог и отмечена.")
+
+    def _remove_custom_app(self):
+        label = str(self.var_act_custom_app.get()).strip()
+        aid = self.custom_app_label_to_id.get(label)
+        if not aid:
+            return
+        custom = self._custom_apps_map()
+        raw = custom.get(aid)
+        title = str((raw or {}).get("title") or aid)
+        if not messagebox.askyesno("Активности", f"Удалить программу «{title}» из списка своих?", parent=self.root):
+            return
+        acts_before = json.loads(json.dumps(self._activities_map(), ensure_ascii=False))
+        custom_before = json.loads(json.dumps(custom, ensure_ascii=False))
+        acts = self._activities_map()
+        for act in acts.values():
+            if isinstance(act, dict):
+                act["apps"] = [a for a in (act.get("apps") or []) if a != aid]
+        custom.pop(aid, None)
+        if not self._save_data():
+            self.data["apps"] = custom_before
+            self.data["activities"] = acts_before
+            return
+        selected = set(self._selected_activity_app_ids())
+        selected.discard(aid)
+        self._rebuild_activity_app_checks(selected=selected)
+        self._refresh_activities_tree(select_id=self.editing_activity)
+        self._set_act_hint(f"Программа «{title}» удалена.")
+
+    def _new_activity(self):
+        acts = self._activities_map()
+        n = 1
+        while f"custom_act_{n}" in acts:
+            n += 1
+        aid = f"custom_act_{n}"
+        acts[aid] = {
+            "title": "Новая деятельность",
+            "aliases": ["новая деятельность"],
+            "apps": [],
+            "close_games": True,
+            "play_music": False,
+        }
+        if not self._save_data():
+            acts.pop(aid, None)
+            return
+        self._refresh_activities_tree(select_id=aid)
+        self.act_title_entry.focus_set()
+        self.root.update_idletasks()
+        self._set_act_hint("Заполните название, фразы и программы — затем нажмите «Сохранить деятельность».")
+
+    def _delete_activity(self):
+        aid = self.editing_activity
+        if not aid:
+            return
+        acts = self._activities_map()
+        if aid not in acts:
+            return
+        title = str(acts[aid].get("title") or aid)
+        if len(acts) <= 1:
+            messagebox.showinfo("Активности", "Нельзя удалить последнюю деятельность.", parent=self.root)
+            return
+        if not messagebox.askyesno("Активности", f"Удалить деятельность «{title}»?", parent=self.root):
+            return
+        acts_before = json.loads(json.dumps(acts, ensure_ascii=False))
+        del acts[aid]
+        if not self._save_data():
+            self.data["activities"] = acts_before
+            return
+        self.editing_activity = None
+        self._refresh_activities_tree()
+        self._set_act_hint(f"Деятельность «{title}» удалена.")
+
+    def _save_activity(self):
+        aid = self.editing_activity
+        acts = self._activities_map()
+        if not aid or aid not in acts:
+            messagebox.showinfo("Активности", "Выберите деятельность слева или создайте новую.", parent=self.root)
+            return False
+        title = str(self.var_act_title.get()).strip()
+        if not title:
+            messagebox.showerror("Активности", "Укажите название деятельности.", parent=self.root)
+            return False
+        raw_aliases = str(self.var_act_aliases.get()).replace(";", ",")
+        seen = set()
+        aliases = []
+        for part in raw_aliases.split(","):
+            alias = re.sub(r"\s+", " ", part).strip()
+            if not alias:
+                continue
+            key = alias.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            aliases.append(alias)
+        if not aliases:
+            aliases = [title.lower()]
+        apps = self._selected_activity_app_ids()
+        old = acts.get(aid)
+        old_copy = json.loads(json.dumps(old, ensure_ascii=False)) if isinstance(old, dict) else None
+        acts[aid] = {
+            "title": title,
+            "aliases": aliases,
+            "apps": apps,
+            "close_games": bool(self.var_act_close_games.get()),
+            "play_music": bool(self.var_act_play_music.get()),
+        }
+        if not self._save_data():
+            if old_copy is None:
+                acts.pop(aid, None)
+            else:
+                acts[aid] = old_copy
+            return False
+        self._refresh_activities_tree(select_id=aid)
+        self._set_status(f"Деятельность «{title}» сохранена")
+        return True
+
+    # ------------------------------------------------------------------ настройки
+
     def _build_settings_tab(self):
         tab = ttk.Frame(self.notebook, style="TFrame")
         self.notebook.add(tab, text="Настройки и запуск")
@@ -1519,6 +1969,29 @@ class VoiceGamesApp:
                     game["categories"] = [str(c).strip() for c in cats if str(c).strip()]
         data["settings"] = merged
         data["games"] = games
+        default_acts = {}
+        if vg is not None:
+            try:
+                default_acts = vg.default_activities()
+            except Exception:  # noqa: BLE001
+                default_acts = {}
+        raw_acts = data.get("activities")
+        if not isinstance(raw_acts, dict) or not raw_acts:
+            raw_acts = default_acts
+        acts = {}
+        for aid, act in raw_acts.items():
+            if not isinstance(act, dict):
+                continue
+            acts[str(aid)] = {
+                "title": str(act.get("title") or aid).strip() or str(aid),
+                "aliases": [str(x).strip() for x in (act.get("aliases") or []) if str(x).strip()],
+                "apps": [str(x).strip() for x in (act.get("apps") or []) if str(x).strip()],
+                "close_games": bool(act.get("close_games")),
+                "play_music": bool(act.get("play_music")),
+            }
+        data["activities"] = acts
+        apps = data.get("apps")
+        data["apps"] = apps if isinstance(apps, dict) else {}
         return data
 
     def _read_games_file_direct(self, show_errors=True):
@@ -1553,6 +2026,7 @@ class VoiceGamesApp:
         self.data = data
         self.running_flags = {}
         self._sync_category_names_from_data(write_back=True)
+        self._refresh_activities_tree()
         self._load_settings_into_form()
         self._update_restore_button()
         self._blank_editor()
@@ -3668,7 +4142,8 @@ def run_self_test(app):
 
     combo_popdown_ok = False
     try:
-        app.notebook.select(1)
+        settings_index = tab_names.index("Настройки и запуск") if "Настройки и запуск" in tab_names else 0
+        app.notebook.select(settings_index)
         root.update_idletasks()
         root.update()
         popdown = root.tk.call("ttk::combobox::PopdownWindow", str(app.engine_combo))
@@ -3939,6 +4414,21 @@ def run_self_test(app):
             app._new_game()
         except Exception:  # noqa: BLE001
             pass
+    activities_ok = False
+    try:
+        acts = app._activities_map()
+        catalog = app._gui_app_catalog()
+        editing = app.editing_activity
+        activities_ok = (
+            isinstance(acts, dict) and len(acts) >= 1
+            and bool(catalog)
+            and editing in acts
+            and len(app.activity_tree.get_children()) == len(acts)
+            and len(app.act_app_vars) == len(catalog)
+            and app.var_act_title.get() == str((acts.get(editing) or {}).get("title") or editing)
+        )
+    except Exception:  # noqa: BLE001
+        activities_ok = False
     all_ok = (
         theme_ok and combo_popdown_ok and parse_ok and button_ok
         and alias_add_ok and alias_dedup_ok and editor_ok
@@ -3946,6 +4436,7 @@ def run_self_test(app):
         and speech_gender_helpers_ok and gender_gui_ok
         and category_helpers_ok and category_gui_ok
         and volume_gui_ok and wake_hint_ok and autocheck_button_ok
+        and activities_ok
     )
     user_voice_values = [value for value in voice_values if ":" in value]
     lines = [
@@ -3980,6 +4471,8 @@ def run_self_test(app):
         f"volume_gui_ok={volume_gui_ok}",
         f"wake_hint_ok={wake_hint_ok}",
         f"autocheck_button_ok={autocheck_button_ok}",
+        f"activities_ok={activities_ok}",
+        f"activities={len(app._activities_map())}",
     ]
     for line in lines:
         _stdout(line)

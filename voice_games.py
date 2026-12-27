@@ -12,6 +12,7 @@
 import argparse
 import base64
 import ctypes
+import glob
 import json
 import os
 import queue
@@ -3049,6 +3050,351 @@ def speech_title(key, title):
 
 
 # ----------------------------------------------------------------------------
+# Активности («давай работать», «давай рисовать»): каталог программ и режимы
+# ----------------------------------------------------------------------------
+
+
+WORK_APP_DEFS = [
+    {"id": "chrome", "title": "Google Chrome",
+     "globs": [r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+               r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+               r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"],
+     "processes": ["chrome.exe"]},
+    {"id": "edge", "title": "Microsoft Edge",
+     "globs": [r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
+               r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"],
+     "processes": ["msedge.exe"]},
+    {"id": "obsidian", "title": "Obsidian",
+     "globs": [r"%LOCALAPPDATA%\Programs\Obsidian\Obsidian.exe",
+               r"%LOCALAPPDATA%\Obsidian\Obsidian.exe",
+               r"%ProgramFiles%\Obsidian\Obsidian.exe"],
+     "processes": ["Obsidian.exe"]},
+    {"id": "krita", "title": "Krita",
+     "globs": [r"%ProgramFiles%\Krita (x64)\bin\krita.exe",
+               r"%ProgramFiles%\Krita\bin\krita.exe",
+               r"%LOCALAPPDATA%\Programs\Krita\bin\krita.exe"],
+     "processes": ["krita.exe"]},
+    {"id": "telegram", "title": "Telegram",
+     "globs": [r"%LOCALAPPDATA%\Programs\Telegram Desktop\Telegram.exe",
+               r"%LOCALAPPDATA%\Telegram Desktop\Telegram.exe"],
+     "processes": ["Telegram.exe"]},
+    {"id": "vscode", "title": "Visual Studio Code",
+     "globs": [r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe",
+               r"%ProgramFiles%\Microsoft VS Code\Code.exe"],
+     "processes": ["Code.exe"]},
+    {"id": "wps_docs", "title": "WPS Документы",
+     "globs": [r"%LOCALAPPDATA%\Kingsoft\WPS Office\*\office6\wps.exe",
+               r"%ProgramFiles%\Kingsoft\WPS Office\*\office6\wps.exe",
+               r"%ProgramFiles(x86)%\Kingsoft\WPS Office\*\office6\wps.exe"],
+     "processes": ["wps.exe"]},
+    {"id": "wps_sheets", "title": "WPS Таблицы",
+     "globs": [r"%LOCALAPPDATA%\Kingsoft\WPS Office\*\office6\et.exe",
+               r"%ProgramFiles%\Kingsoft\WPS Office\*\office6\et.exe",
+               r"%ProgramFiles(x86)%\Kingsoft\WPS Office\*\office6\et.exe"],
+     "processes": ["et.exe"]},
+    {"id": "wps_slides", "title": "WPS Презентации",
+     "globs": [r"%LOCALAPPDATA%\Kingsoft\WPS Office\*\office6\wpp.exe",
+               r"%ProgramFiles%\Kingsoft\WPS Office\*\office6\wpp.exe",
+               r"%ProgramFiles(x86)%\Kingsoft\WPS Office\*\office6\wpp.exe"],
+     "processes": ["wpp.exe"]},
+    {"id": "wps_pdf", "title": "WPS PDF",
+     "globs": [r"%LOCALAPPDATA%\Kingsoft\WPS Office\*\office6\wpspdf.exe",
+               r"%ProgramFiles%\Kingsoft\WPS Office\*\office6\wpspdf.exe",
+               r"%ProgramFiles(x86)%\Kingsoft\WPS Office\*\office6\wpspdf.exe"],
+     "processes": ["wpspdf.exe"]},
+    {"id": "discord", "title": "Discord",
+     "globs": [r"%LOCALAPPDATA%\Discord\app-*\Discord.exe"],
+     "processes": ["Discord.exe"]},
+    {"id": "steam", "title": "Steam",
+     "globs": [r"%ProgramFiles(x86)%\Steam\steam.exe", r"%ProgramFiles%\Steam\steam.exe"],
+     "processes": ["steam.exe"]},
+    {"id": "notepad", "title": "Блокнот",
+     "globs": [r"%WINDIR%\system32\notepad.exe"],
+     "processes": ["notepad.exe"]},
+    {"id": "calculator", "title": "Калькулятор",
+     "globs": [r"%WINDIR%\system32\calc.exe"],
+     "processes": ["CalculatorApp.exe", "Calculator.exe", "calc.exe"]},
+    {"id": "paint", "title": "Paint",
+     "globs": [r"%LOCALAPPDATA%\Microsoft\WindowsApps\mspaint.exe",
+               r"%WINDIR%\system32\mspaint.exe",
+               r"%ProgramFiles%\WindowsApps\mspaint.exe"],
+     "processes": ["mspaint.exe", "PaintApp.exe", "Paint.exe"]},
+    {"id": "roblox_studio", "title": "Roblox Studio",
+     "globs": [r"%LOCALAPPDATA%\Roblox\Versions\*\RobloxStudioBeta.exe"],
+     "processes": ["RobloxStudioBeta.exe"]},
+]
+
+
+def default_activities():
+    return {
+        "work": {
+            "title": "Работа",
+            "aliases": ["работать", "работа", "работы", "за работу", "поработать", "поработаем"],
+            "apps": ["chrome", "wps_docs"],
+            "close_games": True,
+            "play_music": True,
+        },
+        "write": {
+            "title": "Писать",
+            "aliases": ["писать", "писание", "писательство", "поработать над текстом"],
+            "apps": ["obsidian", "notepad"],
+            "close_games": True,
+            "play_music": False,
+        },
+        "draw": {
+            "title": "Рисовать",
+            "aliases": ["рисовать", "рисование", "порисовать", "заняться рисованием"],
+            "apps": ["krita"],
+            "close_games": True,
+            "play_music": True,
+        },
+        "study": {
+            "title": "Учёба",
+            "aliases": ["учиться", "учеба", "учится", "делать уроки", "заниматься"],
+            "apps": ["chrome", "wps_docs", "notepad"],
+            "close_games": True,
+            "play_music": False,
+        },
+        "rest": {
+            "title": "Отдых",
+            "aliases": ["отдыхать", "отдых", "отдохнуть", "расслабиться"],
+            "apps": ["steam", "discord"],
+            "close_games": False,
+            "play_music": True,
+        },
+    }
+
+
+def _expand_percent_env(text):
+    def repl(match):
+        return os.environ.get(match.group(1), "")
+    return re.sub(r"%([^%]+)%", repl, str(text or ""))
+
+
+def _resolve_app_target(defn):
+    patterns = []
+    for raw in defn.get("globs") or []:
+        expanded = _expand_percent_env(raw)
+        if not expanded:
+            continue
+        patterns.append(expanded)
+    matches = []
+    for pat in patterns:
+        if any(ch in pat for ch in "*?["):
+            for found in glob.glob(pat):
+                p = Path(found)
+                if p.is_file():
+                    try:
+                        matches.append((p.stat().st_mtime, found))
+                    except OSError:
+                        matches.append((0.0, found))
+        else:
+            p = Path(pat)
+            if p.is_file():
+                try:
+                    matches.append((p.stat().st_mtime, str(p)))
+                except OSError:
+                    matches.append((0.0, str(p)))
+    if not matches:
+        return ""
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return matches[0][1]
+
+
+def scan_work_apps():
+    apps = {}
+    for defn in WORK_APP_DEFS:
+        target = _resolve_app_target(defn)
+        installed = bool(target)
+        apps[defn["id"]] = {
+            "id": defn["id"],
+            "title": defn["title"],
+            "target": target,
+            "args": [],
+            "workdir": str(Path(target).parent) if target else "",
+            "processes": list(defn.get("processes") or []),
+            "installed": installed,
+            "preset": True,
+        }
+    return apps
+
+
+def build_app_catalog(custom_apps=None):
+    catalog = scan_work_apps()
+    if isinstance(custom_apps, dict):
+        for app_id, raw in custom_apps.items():
+            if not isinstance(raw, dict):
+                continue
+            target = str(raw.get("target") or "").strip()
+            if not target:
+                continue
+            title = str(raw.get("title") or Path(target).stem).strip() or Path(target).stem
+            processes = [str(x) for x in (raw.get("processes") or []) if str(x).strip()]
+            if not processes:
+                processes = [Path(target).name]
+            catalog[str(app_id)] = {
+                "id": str(app_id),
+                "title": title,
+                "target": target,
+                "args": [str(a) for a in (raw.get("args") or []) if str(a).strip()],
+                "workdir": str(raw.get("workdir") or Path(target).parent),
+                "processes": processes,
+                "installed": Path(target).is_file(),
+                "preset": False,
+                "custom": True,
+            }
+    return catalog
+
+
+ACTIVITY_LEAD_WORDS = (
+    "давай", "давайка", "давайте", "попробуем", "попробуй", "начнем", "начнём",
+    "начни", "начинаем", "начинай", "пошли", "поехали", "хочу", "ну", "а", "и",
+    "пожалуйста", "можно", "перейти", "переключись", "переключитесь", "включи",
+    "включим", "займемся", "займёмся", "займись", "режим", "режима",
+)
+ACTIVITY_EXIT_WORDS = (
+    "хватит", "заверши", "завершить", "завершили", "закончи", "закончить",
+    "перестать", "перестань", "перестаем", "перестаём", "останови", "остановимся",
+    "прекрати", "прекратить", "надоело", "хватит",
+)
+ACTIVITY_GRAMMAR_WORDS = sorted({
+    "давай", "давайка", "давайте", "попробуем", "начни", "начинаем", "начинай",
+    "начнем", "начнём", "пошли", "хочу", "ну", "заверши", "завершить", "завершили",
+    "закончи", "закончить", "хватит", "перестать", "перестань", "перестаем",
+    "останови", "остановимся", "прекрати", "переключись", "включи", "режим",
+    "работать", "работа", "работай", "работаю", "работаем", "поработать",
+    "занятия", "занятие", "заниматься", "занимаюсь",
+    "рисовать", "рисование", "рисую", "рисуем", "нарисовать", "порисовать",
+    "писать", "пишу", "пишем", "писание", "письмо", "написание", "писательство",
+    "учиться", "учеба", "учёба", "учусь", "учится", "учить", "учение", "уроки",
+    "отдыхать", "отдых", "отдохнуть", "отдыхаем", "расслабиться",
+})
+
+ACTIVITY_TITLE_SPEECH = {
+    "Работа": "работа",
+    "Писать": "писать",
+    "Рисовать": "рисовать",
+    "Учёба": "учёба",
+    "Учеба": "учёба",
+    "Отдых": "отдых",
+}
+
+
+def match_activity(tokens, activities):
+    """Ищет деятельность по фразе. Возвращает (activity_id, activity) или (None, None)."""
+    if not isinstance(activities, dict) or not tokens:
+        return None, None
+    toks = [normalize_text(t) for t in tokens if str(t).strip()]
+    toks = [t for t in toks if t]
+    if not toks:
+        return None, None
+    best = None
+    for act_id, act in activities.items():
+        if not isinstance(act, dict):
+            continue
+        aliases = []
+        for raw in act.get("aliases") or []:
+            na = normalize_text(raw)
+            if na:
+                aliases.append(na)
+        title = normalize_text(act.get("title") or "")
+        if title:
+            aliases.append(title)
+        for alias in aliases:
+            words = alias.split()
+            if not words or len(words) > len(toks):
+                continue
+            if phrase_in(toks, alias):
+                score = len(words) * 100 + len(alias)
+                if best is None or score > best[0]:
+                    best = (score, str(act_id), act)
+    if best is None:
+        return None, None
+    return best[1], best[2]
+
+
+def find_app_processes(app):
+    """Процессы программы из каталога активностей (по именам процессов и пути exe)."""
+    if psutil is None or not isinstance(app, dict):
+        return []
+    names = {str(n).lower() for n in (app.get("processes") or []) if str(n).strip()}
+    target = _norm_path(app.get("target") or "") if app.get("target") else ""
+    out = []
+    if not names and not target:
+        return out
+    for proc in psutil.process_iter(["pid", "name", "exe"]):
+        try:
+            info = proc.info or {}
+            name = str(info.get("name") or "").lower()
+            exe = _norm_path(info.get("exe") or "") if info.get("exe") else ""
+            if name in names or (target and exe and exe == target):
+                out.append(proc)
+        except Exception:
+            continue
+    return out
+
+
+def start_work_app(app_id, app):
+    """Запускает программу из каталога активностей. Возвращает (ok, сообщение)."""
+    title = str(app.get("title") or app_id)
+    if app.get("installed") is False:
+        return False, f"{title} не установлена."
+    target = str(app.get("target") or "")
+    if not target or not Path(target).is_file():
+        return False, f"Не нашла файл программы «{title}»."
+    if find_app_processes(app):
+        return True, f"{title} уже открыта."
+    args = [str(a) for a in (app.get("args") or []) if str(a).strip()]
+    workdir = str(app.get("workdir") or Path(target).parent)
+    flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP if IS_WINDOWS else 0
+    try:
+        subprocess.Popen(
+            [target, *args], cwd=workdir, close_fds=True, creationflags=flags,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 740 and IS_WINDOWS:
+            log(f"Для открытия {title} нужны права администратора — показываю запрос UAC")
+            if _shell_execute_runas(target, args, workdir):
+                return True, f"{title}: запрошены права администратора."
+            return False, f"Не удалось открыть {title}: нужны права администратора."
+        log(f"Ошибка открытия {title}: {exc}")
+        return False, f"Не удалось открыть {title}."
+    except Exception as exc:  # noqa: BLE001
+        log(f"Ошибка открытия {title}: {exc}")
+        return False, f"Не удалось открыть {title}."
+    log(f"Открываю программу: {title} ({target})")
+    return True, f"{title} открыта."
+
+
+def close_work_app(app_id, app, timeout=5.0):
+    """Закрывает программу из каталога активностей. Возвращает (ok, сообщение)."""
+    title = str(app.get("title") or app_id)
+    procs = find_app_processes(app)
+    if not procs:
+        return False, f"{title} сейчас не открыта."
+    pids = {int(p.pid) for p in procs}
+    names = sorted({str((p.info or {}).get("name") or p.pid) for p in procs})
+    log(f"Закрываю программу {title}: процессы {names}")
+    try:
+        close_windows_of(pids)
+    except Exception:
+        pass
+    deadline = time.time() + float(timeout)
+    while time.time() < deadline:
+        if not any(_pid_alive(pid) for pid in pids):
+            break
+        time.sleep(0.25)
+    for proc in procs:
+        try:
+            if proc.is_running():
+                kill_process_tree(proc)
+        except Exception:
+            continue
+    return True, f"{title} закрыта."
+
+
+# ----------------------------------------------------------------------------
 # games.json: загрузка, слияние, сохранение
 # ----------------------------------------------------------------------------
 
@@ -3059,10 +3405,18 @@ def load_games_file(create=True):
         if not create:
             return None
         data = {"settings": dict(DEFAULT_SETTINGS), "games": {}}
+    if not isinstance(data, dict):
+        data = {"settings": dict(DEFAULT_SETTINGS), "games": {}}
+    result = dict(data)
     settings = dict(DEFAULT_SETTINGS)
     settings.update(data.get("settings") or {})
-    games = data.get("games") or {}
-    return {"settings": settings, "games": games}
+    result["settings"] = settings
+    result["games"] = data.get("games") or {}
+    if not isinstance(result.get("activities"), dict):
+        result["activities"] = default_activities()
+    if not isinstance(result.get("apps"), dict):
+        result["apps"] = {}
+    return result
 
 
 def merge_games(data, discovered=None):
@@ -4041,10 +4395,47 @@ class CommandProcessor:
         self._awake_until = 0.0
         self._pending_categories = []
         self._pending_categories_until = 0.0
+        self.activities = self._activities_data(data)
+        self.apps = data.get("apps") if isinstance(data, dict) else None
+        self._activity_sessions = {}
         self._watch_file = False
         self._watch_mtime = None
         self._watch_checked = 0.0
         self._refresh_lookup()
+
+    @staticmethod
+    def _activities_data(data):
+        raw = data.get("activities") if isinstance(data, dict) else None
+        if not isinstance(raw, dict) or not raw:
+            return default_activities()
+        out = {}
+        for aid, a in raw.items():
+            if not isinstance(a, dict):
+                continue
+            act_title = str(a.get("title") or aid).strip() or str(aid)
+            aliases = [str(x).strip() for x in (a.get("aliases") or []) if str(x).strip()]
+            apps = [str(x).strip() for x in (a.get("apps") or []) if str(x).strip()]
+            out[str(aid)] = {
+                "title": act_title,
+                "aliases": aliases,
+                "apps": apps,
+                "close_games": bool(a.get("close_games")),
+                "play_music": bool(a.get("play_music")),
+            }
+        if not out:
+            return default_activities()
+        return out
+
+    def _activity_map(self):
+        return self.activities if isinstance(self.activities, dict) else {}
+
+    def _activity_catalog(self):
+        custom = self.apps if isinstance(self.apps, dict) else {}
+        try:
+            return build_app_catalog(custom)
+        except Exception as exc:  # noqa: BLE001
+            log(f"Не удалось построить каталог программ: {exc}")
+            return {}
 
     def _refresh_lookup(self):
         self._title_to_key = {}
@@ -4100,6 +4491,14 @@ class CommandProcessor:
         if isinstance(fresh_settings, dict):
             self.settings.clear()
             self.settings.update(fresh_settings)
+        fresh_acts = fresh.get("activities")
+        if isinstance(fresh_acts, dict):
+            self.activities = self._activities_data(fresh)
+            self.data["activities"] = dict(self.activities)
+        fresh_apps = fresh.get("apps")
+        if isinstance(fresh_apps, dict):
+            self.apps = fresh_apps
+            self.data["apps"] = fresh_apps
         self._refresh_lookup()
         _apply_volume_to_speaker(self.speaker, self.settings.get("tts_volume", 1.0))
         wake = ", ".join(str(w) for w in (self.settings.get("wake_words") or []) if str(w).strip()) or "нет"
@@ -4195,10 +4594,12 @@ class CommandProcessor:
 
     def help_text(self):
         return ("Команды: запусти <игра>, закрой <игра>, запусти <игра> через час, "
-                "выключи <игра> через 30 минут, напомни через час <что сделать>, какие игры, что запущено, "
-                "автопроверка игр, включи Яндекс Музыку, пауза, продолжи музыку, "
+                "напомни через час <что сделать>, какие игры, что запущено, "
+                "включи Яндекс Музыку, пауза, продолжи музыку, "
                 "следующий трек, предыдущий трек, предложи категории, во что поиграть, "
-                "во что я играл, выход (или экстренно «суицид» — закрыть всё и выйти).")
+                "во что я играл, выход (или экстренно «суицид» — закрыть всё и выйти). "
+                "Активности: давай работать / рисовать / писать / учиться / отдыхать — "
+                "открыть нужные программы и закрыть игры; «заверши <деятельность>» — закрыть эти программы.")
 
     # -- категории и подбор игр ---------------------------------------------
 
@@ -4645,7 +5046,7 @@ class CommandProcessor:
             checked += 1
             if checked >= 3:
                 break
-        return False
+        return self._is_activity_tokens(tokens)
 
     def _standby_gate(self, tokens):
         """Режим ожидания: пока не услышим кодовое слово — фраза игнорируется."""
@@ -5257,6 +5658,162 @@ class CommandProcessor:
         log(f"Таймер сработал: {action} {title}")
         self.respond(result)
 
+    def _activity_tokens_split(self, tokens):
+        """Отделяет вводные слова и слово выхода. Возвращает (exit?, остаток)."""
+        toks = [str(t) for t in (tokens or []) if str(t).strip()]
+        i = 0
+        while i < len(toks) and (toks[i] in ACTIVITY_LEAD_WORDS or toks[i] in FILLERS):
+            i += 1
+        rest = toks[i:]
+        if not rest:
+            return False, []
+        is_exit = rest[0] in ACTIVITY_EXIT_WORDS
+        if is_exit:
+            rest = rest[1:]
+            while rest and (rest[0] in ACTIVITY_LEAD_WORDS or rest[0] in FILLERS):
+                rest = rest[1:]
+        return is_exit, rest
+
+    def _is_activity_tokens(self, tokens):
+        acts = self._activity_map()
+        if not acts:
+            return False
+        is_exit, rest = self._activity_tokens_split(tokens)
+        if not rest:
+            return False
+        act_id, _act = match_activity(rest, acts)
+        if not act_id:
+            return False
+        return True if is_exit else True
+
+    def _maybe_activity_request(self, tokens):
+        acts = self._activity_map()
+        if not acts:
+            return None
+        is_exit, rest = self._activity_tokens_split(tokens)
+        if is_exit and not rest:
+            names = ", ".join(str((a or {}).get("title") or k) for k, a in acts.items())
+            return f"Какую деятельность завершить? Доступны: {names}."
+        if is_exit:
+            act_id, _act = match_activity(rest, acts)
+            if act_id:
+                return self._exit_activity(act_id)
+            return None
+        if not rest:
+            return None
+        act_id, _act = match_activity(rest, acts)
+        if not act_id:
+            return None
+        return self._run_activity(act_id)
+
+    def _run_activity(self, act_id):
+        act = self._activity_map().get(act_id)
+        if not isinstance(act, dict):
+            return "Такая деятельность не настроена."
+        title = str(act.get("title") or act_id)
+        catalog = self._activity_catalog()
+        dry = self.dry_run
+        close_msgs = []
+        if act.get("close_games"):
+            skip_music = bool(act.get("play_music"))
+            for key, g in self.running_games():
+                launch = (g or {}).get("launch") or {}
+                is_music = (str((g or {}).get("source") or "") == "music"
+                            or str(launch.get("after_launch") or "").lower() == "music_play")
+                if skip_music and is_music:
+                    continue
+                close_msgs.append(self.do_close(key, g))
+        opened = []
+        unavailable = []
+        failed = []
+        started = []
+        app_ids = [str(a) for a in (act.get("apps") or []) if str(a).strip()]
+        for app_id in app_ids:
+            app = catalog.get(app_id)
+            if not isinstance(app, dict):
+                unavailable.append(f"{app_id} (неизвестная программа)")
+                continue
+            app_title = str(app.get("title") or app_id)
+            if not app.get("installed"):
+                unavailable.append(app_title)
+                continue
+            if dry:
+                opened.append(app_title)
+                started.append(app_id)
+                continue
+            ok, msg = start_work_app(app_id, app)
+            if ok:
+                opened.append(app_title)
+                started.append(app_id)
+            else:
+                log(msg)
+                failed.append(f"{app_title}: {msg}")
+        music_msg = ""
+        if act.get("play_music"):
+            music_msg = self._launch_music_default()
+        self._activity_sessions[str(act_id)] = started
+        if dry:
+            text = f"[dry-run] Начинаю «{title}»"
+            if opened:
+                text += f" — {', '.join(opened)}"
+            if close_msgs:
+                text += f" · закрываю игры ({len(close_msgs)})"
+            if unavailable:
+                text += f" · не установлено: {', '.join(unavailable)}"
+            if failed:
+                text += f" · ошибка: {'; '.join(failed)}"
+            if music_msg:
+                clean = music_msg.strip()
+                if clean.startswith("[dry-run] "):
+                    clean = clean[len("[dry-run] "):]
+                text += " · " + clean.rstrip(".")
+            text += "."
+            log(f"Команда: активность {act_id} ({title})")
+            return text
+        if not app_ids and not close_msgs and not music_msg:
+            return f"Деятельность «{title}» не настроена — не выбрано ни одной программы."
+        msgs = []
+        if close_msgs:
+            msgs.append("Закрываю запущенные игры.")
+        if opened:
+            msgs.append("Открываю: " + ", ".join(opened) + ".")
+        if unavailable:
+            msgs.append("Пропущено (не установлено): " + ", ".join(unavailable) + ".")
+        if failed:
+            msgs.append("Не получилось: " + "; ".join(failed) + ".")
+        if music_msg:
+            msgs.append(str(music_msg))
+        text = f"Начинаю «{title}». " + " ".join(msgs)
+        log(f"Команда: активность {act_id} ({title})")
+        return text
+
+    def _exit_activity(self, act_id):
+        act = self._activity_map().get(act_id)
+        title = str((act or {}).get("title") or act_id)
+        started = self._activity_sessions.pop(str(act_id), None)
+        catalog = self._activity_catalog()
+        if started is None:
+            started = []
+        if self.dry_run:
+            names = []
+            for app_id in started:
+                app = catalog.get(str(app_id))
+                names.append(str((app or {}).get("title") or app_id))
+            log(f"Команда: завершение активности {act_id} ({title})")
+            return (f"[dry-run] Завершаю «{title}»: закрываю "
+                    f"{', '.join(names) or 'ничего не открыто'}.")
+        messages = []
+        for app_id in started:
+            app = catalog.get(str(app_id))
+            if not isinstance(app, dict):
+                continue
+            _ok, msg = close_work_app(str(app_id), app)
+            messages.append(msg)
+        log(f"Команда: завершение активности {act_id} ({title})")
+        if not messages:
+            return f"Деятельность «{title}» сейчас не активна."
+        return f"Деятельность «{title}» завершена. " + " ".join(messages)
+
     def _maybe_timer_request(self, tokens):
         clean_tokens, _wake = self._strip_wake_tokens(list(tokens))
         parsed = extract_timer_delay(clean_tokens)
@@ -5434,6 +5991,12 @@ class CommandProcessor:
         timer_response = self._maybe_timer_request(tokens)
         if timer_response is not None:
             return timer_response
+
+        activity_response = self._maybe_activity_request(tokens)
+        if activity_response is not None:
+            return self.respond(
+                activity_response, speak_text="" if self.dry_run else None,
+            )
 
         music_action = self._music_control_intent(tokens)
         if music_action is None and len(tokens) <= 3 and ("дальше" in tokens or "назад" in tokens):
@@ -5973,7 +6536,7 @@ def load_vosk():
     return Model, KaldiRecognizer
 
 
-def build_grammar(games, settings):
+def build_grammar(games, settings, activities=None):
     words = set()
     for key, game in games.items():
         for alias in all_aliases(key, game):
@@ -5997,6 +6560,17 @@ def build_grammar(games, settings):
             words.add(tok)
     for tok in TIMER_GRAMMAR_WORDS:
         words.add(tok)
+    for tok in ACTIVITY_GRAMMAR_WORDS:
+        words.add(tok)
+    if isinstance(activities, dict):
+        for act in activities.values():
+            if not isinstance(act, dict):
+                continue
+            phrases = list(act.get("aliases") or []) + [act.get("title") or ""]
+            for phrase in phrases:
+                for tok in normalize_text(phrase).split():
+                    if CYR_RE.search(tok) and not LAT_RE.search(tok) and not any(ch.isdigit() for ch in tok):
+                        words.add(tok)
     words.add("стоп")
     return json.dumps(sorted(words) + ["[unk]"], ensure_ascii=False)
 
@@ -6135,7 +6709,8 @@ class VoiceListener:
             while not self.processor.stop_requested:
                 if self.processor.reload_if_changed() and self.processor.settings.get("use_grammar", True):
                     grammar = filter_grammar(
-                        build_grammar(self.processor.games, self.processor.settings), self.model,
+                        build_grammar(self.processor.games, self.processor.settings,
+                                      self.processor.activities), self.model,
                     )
                     if grammar != self.grammar_json:
                         self.grammar_json = grammar
@@ -6432,7 +7007,9 @@ def run_text_mode(processor):
 def run_voice_mode(processor, model, KaldiRecognizer, device, debug):
     grammar_json = None
     if processor.settings.get("use_grammar", True):
-        grammar_json = filter_grammar(build_grammar(processor.games, processor.settings), model)
+        grammar_json = filter_grammar(
+            build_grammar(processor.games, processor.settings, processor.activities), model,
+        )
     processor.enable_file_watch()
     listener = VoiceListener(processor, model, KaldiRecognizer, device=device,
                              grammar_json=grammar_json, debug=debug)
@@ -6788,7 +7365,7 @@ def main(argv=None):
         finally:
             os.chdir(prev_cwd)
         if args.wav:
-            grammar_json = build_grammar(processor.games, processor.settings) \
+            grammar_json = build_grammar(processor.games, processor.settings, processor.activities) \
                 if processor.settings.get("use_grammar", True) else None
             if grammar_json:
                 grammar_json = filter_grammar(grammar_json, model)
