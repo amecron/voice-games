@@ -15,6 +15,8 @@ portable_build/
 # Личные данные и журналы
 games.json
 history.json
+timers.json
+timers.json.tmp
 *.log
 
 # Системное

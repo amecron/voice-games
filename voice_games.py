@@ -42,6 +42,7 @@ MODEL_DIR = BASE_DIR / "models" / "vosk-model-small-ru-0.22"
 GAMES_FILE = BASE_DIR / "games.json"
 HISTORY_FILE = BASE_DIR / "history.json"
 LOG_FILE = BASE_DIR / "voice_games.log"
+TIMERS_FILE = BASE_DIR / "timers.json"
 
 IS_WINDOWS = os.name == "nt"
 CREATE_NO_WINDOW = 0x08000000
@@ -3617,6 +3618,177 @@ EMERGENCY_PHRASES = [
     "экстренная очистка", "экстренный выход", "экстренное завершение",
 ]
 
+# Таймеры: «через час», «через 30 минут», «через полчаса», «через два часа»...
+TIMER_NUMBER_WORDS = {
+    "ноль": 0, "один": 1, "одна": 1, "одну": 1, "два": 2, "две": 2, "три": 3,
+    "четыре": 4, "пять": 5, "шесть": 6, "семь": 7, "восемь": 8, "девять": 9,
+    "десять": 10, "одиннадцать": 11, "двенадцать": 12, "тринадцать": 13,
+    "четырнадцать": 14, "пятнадцать": 15, "шестнадцать": 16, "семнадцать": 17,
+    "восемнадцать": 18, "девятнадцать": 19, "двадцать": 20, "тридцать": 30,
+    "сорок": 40, "пятьдесят": 50, "шестьдесят": 60, "семьдесят": 70,
+    "восемьдесят": 80, "девяносто": 90, "сто": 100,
+}
+TIMER_HOUR_TOKENS = {"час", "часа", "часов", "часик", "часика", "часок", "часочка", "ч"}
+TIMER_MINUTE_TOKENS = {"минута", "минуты", "минут", "минуту", "минутку", "минуточку", "мин"}
+TIMER_SECOND_TOKENS = {"секунда", "секунды", "секунд", "секунду", "секундочку", "сек"}
+TIMER_GRAMMAR_WORDS = (
+    ["через", "полчаса", "полчасика", "полминуты", "полтора", "полторы", "пол",
+     "напомни", "напомнить", "напоминание", "напоминай", "напомню"]
+    + sorted(TIMER_NUMBER_WORDS)
+    + sorted(TIMER_HOUR_TOKENS)
+    + sorted(TIMER_MINUTE_TOKENS)
+    + sorted(TIMER_SECOND_TOKENS)
+)
+
+
+def format_reminder_phrase(text):
+    clean = str(text or "").strip(" \t\n.,;:!?—-–")
+    if not clean:
+        return "Напоминание."
+    low = clean.lower()
+    if low.startswith("надо "):
+        return f"Вам надо {clean[5:].strip()}."
+    if low.startswith("нужно "):
+        return f"Вам нужно {clean[6:].strip()}."
+    if low.startswith(("вам ", "тебе ", "пора ", "не забудь", "не забыть")):
+        return f"Напоминание: {clean}."
+    first = low.split()[0] if low.split() else ""
+    if first.endswith(("ть", "ться", "ти", "чь", "чься")):
+        return f"Вам надо {clean}."
+    return f"Напоминание: {clean}."
+
+
+def _ru_plural(n, one, few, many):
+    n = abs(int(round(float(n))))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not (12 <= n % 100 <= 14):
+        return few
+    return many
+
+
+def format_delay_ru(seconds):
+    total = max(0, int(round(float(seconds))))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts = []
+    if hours:
+        parts.append(f"{hours} {_ru_plural(hours, 'час', 'часа', 'часов')}")
+    if minutes:
+        parts.append(f"{minutes} {_ru_plural(minutes, 'минута', 'минуты', 'минут')}")
+    if secs and not hours:
+        parts.append(f"{secs} {_ru_plural(secs, 'секунда', 'секунды', 'секунд')}")
+    return " ".join(parts) or "0 секунд"
+
+
+def extract_timer_delay(tokens):
+    """Ищет «через <время>» и возвращает (секунды, остальные_токены, фрагмент) или None."""
+    tokens = list(tokens or [])
+    for start, word in enumerate(tokens):
+        if word != "через":
+            continue
+        i = start + 1
+        total = 0.0
+        consumed = False
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok in ("и",) and consumed and i + 1 < len(tokens):
+                i += 1
+                continue
+            if tok in ("полчаса", "полчасика"):
+                total += 1800
+                i += 1
+                consumed = True
+                continue
+            if tok == "полминуты":
+                total += 30
+                i += 1
+                consumed = True
+                continue
+            if tok == "пол" and i + 1 < len(tokens):
+                nxt = tokens[i + 1]
+                if nxt in TIMER_HOUR_TOKENS:
+                    total += 1800
+                    i += 2
+                    consumed = True
+                    continue
+                if nxt in TIMER_MINUTE_TOKENS:
+                    total += 30
+                    i += 2
+                    consumed = True
+                    continue
+            if tok in ("полтора", "полторы", "полутора") and i + 1 < len(tokens):
+                nxt = tokens[i + 1]
+                if nxt in TIMER_HOUR_TOKENS:
+                    total += 5400
+                    i += 2
+                    consumed = True
+                    continue
+                if nxt in TIMER_MINUTE_TOKENS:
+                    total += 90
+                    i += 2
+                    consumed = True
+                    continue
+                if nxt in TIMER_SECOND_TOKENS:
+                    total += 1.5
+                    i += 2
+                    consumed = True
+                    continue
+                break
+            j = i
+            num = None
+            while j < len(tokens):
+                w = tokens[j]
+                if w.isdigit():
+                    if num is None:
+                        num = int(w)
+                        j += 1
+                        continue
+                    break
+                if w in TIMER_NUMBER_WORDS:
+                    val = TIMER_NUMBER_WORDS[w]
+                    num = val if num is None else num + val
+                    j += 1
+                    continue
+                break
+            if num is not None:
+                if j < len(tokens) and tokens[j] in TIMER_HOUR_TOKENS:
+                    total += num * 3600
+                    i = j + 1
+                    consumed = True
+                    continue
+                if j < len(tokens) and tokens[j] in TIMER_MINUTE_TOKENS:
+                    total += num * 60
+                    i = j + 1
+                    consumed = True
+                    continue
+                if j < len(tokens) and tokens[j] in TIMER_SECOND_TOKENS:
+                    total += num
+                    i = j + 1
+                    consumed = True
+                    continue
+                break
+            if tok in TIMER_HOUR_TOKENS:
+                total += 3600
+                i += 1
+                consumed = True
+                continue
+            if tok in TIMER_MINUTE_TOKENS:
+                total += 60
+                i += 1
+                consumed = True
+                continue
+            if tok in TIMER_SECOND_TOKENS:
+                total += 1
+                i += 1
+                consumed = True
+                continue
+            break
+        if consumed and total > 0:
+            remaining = tokens[:start] + tokens[i:]
+            return float(total), remaining, " ".join(tokens[start:i])
+    return None
+
 
 def phrase_in(tokens, phrase):
     p = normalize_text(phrase).split()
@@ -3836,6 +4008,8 @@ def match_game(query, games):
 
 
 class CommandProcessor:
+    TIMER_WARN_SEC = 60.0
+
     def __init__(self, data, dry_run=False, speaker=None):
         self.data = data
         self.settings = data["settings"]
@@ -3844,6 +4018,11 @@ class CommandProcessor:
         self.speaker = speaker
         self.stop_requested = False
         self.emergency_requested = False
+        self._timers = []
+        self._timer_lock = threading.Lock()
+        self._timer_thread = None
+        self._timer_stop = None
+        self._timers_restored = False
         self._session_file_snapshots = snapshot_session_files()
         self._launcher_names = _session_launcher_names(self.games)
         self._initial_launcher_pids = set(_processes_by_names(self._launcher_names).keys())
@@ -4015,7 +4194,8 @@ class CommandProcessor:
         return "Запущено: " + ", ".join(g.get("title", k) for k, g in running) + "."
 
     def help_text(self):
-        return ("Команды: запусти <игра>, закрой <игра>, какие игры, что запущено, "
+        return ("Команды: запусти <игра>, закрой <игра>, запусти <игра> через час, "
+                "выключи <игра> через 30 минут, напомни через час <что сделать>, какие игры, что запущено, "
                 "автопроверка игр, включи Яндекс Музыку, пауза, продолжи музыку, "
                 "следующий трек, предыдущий трек, предложи категории, во что поиграть, "
                 "во что я играл, выход (или экстренно «суицид» — закрыть всё и выйти).")
@@ -4721,6 +4901,9 @@ class CommandProcessor:
             return None
         if self._is_emergency_tokens(tokens):
             return self.process(text)
+        timer_response = self._maybe_timer_request(tokens)
+        if timer_response is not None:
+            return timer_response
         chunks = self._split_utterance(tokens)
         wake_len = self._wake_prefix_len(tokens)
         wake_prefix = tokens[:wake_len] if wake_len else []
@@ -4828,10 +5011,350 @@ class CommandProcessor:
 
         threading.Thread(target=watchdog, name="emergency-gui-watchdog", daemon=True).start()
 
+    def _ensure_timer_thread(self):
+        with self._timer_lock:
+            if self._timer_thread is not None and self._timer_thread.is_alive():
+                return
+            self._timer_stop = threading.Event()
+            self._timer_thread = threading.Thread(
+                target=self._timer_loop, args=(self._timer_stop,), name="game-timer", daemon=True,
+            )
+            self._timer_thread.start()
+
+    def _stop_timers(self, clear_file=False):
+        with self._timer_lock:
+            self._timers.clear()
+            stop = self._timer_stop
+            self._timer_stop = None
+            self._timer_thread = None
+        if stop is not None:
+            stop.set()
+        if clear_file and not self.dry_run:
+            try:
+                if TIMERS_FILE.exists():
+                    TIMERS_FILE.unlink()
+            except OSError:
+                pass
+
+    def _active_timers_payload(self):
+        with self._timer_lock:
+            return [
+                {
+                    "action": e.get("action"),
+                    "key": e.get("key") or "",
+                    "title": e.get("title") or "",
+                    "text": e.get("text") or "",
+                    "delay_sec": float(e.get("delay_sec") or 0.0),
+                    "due": float(e.get("due") or 0.0),
+                    "warn_at": e.get("warn_at"),
+                    "warned": bool(e.get("warned")),
+                }
+                for e in self._timers if not e.get("fired")
+            ]
+
+    def _save_timers(self):
+        if self.dry_run:
+            return
+        try:
+            payload = self._active_timers_payload()
+            tmp = TIMERS_FILE.with_name(TIMERS_FILE.name + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, TIMERS_FILE)
+        except Exception as exc:  # noqa: BLE001
+            log(f"Не удалось сохранить таймеры: {exc}")
+
+    def restore_timers(self):
+        if self.dry_run or getattr(self, "_timers_restored", False):
+            return 0
+        self._timers_restored = True
+        if not TIMERS_FILE.is_file():
+            return 0
+        try:
+            raw = json.loads(TIMERS_FILE.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            log(f"Не удалось прочитать таймеры: {exc}")
+            return 0
+        if not isinstance(raw, list):
+            return 0
+        now = time.time()
+        warn_sec = float(self.TIMER_WARN_SEC or 0.0)
+        restored = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            action = str(item.get("action") or "")
+            if action not in ("launch", "close", "close_all", "reminder"):
+                continue
+            try:
+                due = float(item.get("due"))
+            except (TypeError, ValueError):
+                continue
+            if due <= 0:
+                continue
+            title = str(item.get("title") or "")
+            text = str(item.get("text") or title)
+            key = str(item.get("key") or "")
+            warned = bool(item.get("warned"))
+            warn_at = None
+            if action == "reminder":
+                warned = True
+            else:
+                if item.get("warn_at") is not None:
+                    try:
+                        warn_at = float(item.get("warn_at"))
+                    except (TypeError, ValueError):
+                        warn_at = None
+                if warn_at is None and not warned and warn_sec > 0 and due - now > warn_sec:
+                    warn_at = due - warn_sec
+            try:
+                delay_sec = float(item.get("delay_sec") or 0.0)
+            except (TypeError, ValueError):
+                delay_sec = 0.0
+            restored.append({
+                "action": action, "key": key, "title": title, "text": text,
+                "delay_sec": delay_sec, "due": due, "warn_at": warn_at,
+                "warned": warned, "fired": False,
+            })
+        if not restored:
+            return 0
+        with self._timer_lock:
+            self._timers.extend(restored)
+        self._ensure_timer_thread()
+        log(f"Таймеры восстановлены: {len(restored)}")
+        return len(restored)
+
+    def _schedule_game_timer(self, action, key, title, delay_sec):
+        now = time.time()
+        delay_sec = max(0.05, float(delay_sec))
+        warn_sec = float(self.TIMER_WARN_SEC or 0.0)
+        warn_at = None
+        if warn_sec > 0 and delay_sec > warn_sec:
+            warn_at = now + delay_sec - warn_sec
+        entry = {
+            "action": action,
+            "key": key,
+            "title": title,
+            "text": "",
+            "delay_sec": delay_sec,
+            "due": now + delay_sec,
+            "warn_at": warn_at,
+            "warned": False,
+            "fired": False,
+        }
+        with self._timer_lock:
+            self._timers.append(entry)
+        self._save_timers()
+        self._ensure_timer_thread()
+        due_str = datetime.fromtimestamp(entry["due"]).strftime("%H:%M:%S")
+        log(f"Таймер: {action} {title or 'все игры'} через {format_delay_ru(delay_sec)} (в {due_str})")
+        return entry
+
+    def _schedule_reminder(self, text, delay_sec):
+        now = time.time()
+        delay_sec = max(0.05, float(delay_sec))
+        text = str(text or "").strip()
+        entry = {
+            "action": "reminder",
+            "key": "",
+            "title": text,
+            "text": text,
+            "delay_sec": delay_sec,
+            "due": now + delay_sec,
+            "warn_at": None,
+            "warned": True,
+            "fired": False,
+        }
+        with self._timer_lock:
+            self._timers.append(entry)
+        self._save_timers()
+        self._ensure_timer_thread()
+        due_str = datetime.fromtimestamp(entry["due"]).strftime("%H:%M:%S")
+        log(f"Таймер: напоминание «{text}» через {format_delay_ru(delay_sec)} (в {due_str})")
+        return entry
+
+    def _timer_loop(self, stop_event):
+        while not stop_event.is_set():
+            if self.stop_requested or self.emergency_requested:
+                return
+            now = time.time()
+            events = []
+            next_at = None
+            changed = False
+            with self._timer_lock:
+                for entry in list(self._timers):
+                    if entry["fired"]:
+                        try:
+                            self._timers.remove(entry)
+                        except ValueError:
+                            pass
+                        changed = True
+                        continue
+                    due = entry["due"]
+                    warn_at = entry.get("warn_at")
+                    if now >= due:
+                        entry["fired"] = True
+                        entry["warned"] = True
+                        events.append(("fire", dict(entry)))
+                        try:
+                            self._timers.remove(entry)
+                        except ValueError:
+                            pass
+                        changed = True
+                        continue
+                    if warn_at is not None and not entry["warned"]:
+                        if now >= warn_at:
+                            entry["warned"] = True
+                            events.append(("warn", dict(entry)))
+                            changed = True
+                        else:
+                            next_at = warn_at if next_at is None else min(next_at, warn_at)
+                    next_at = due if next_at is None else min(next_at, due)
+            if changed:
+                self._save_timers()
+            for kind, entry in events:
+                try:
+                    self._run_timer_event(kind, entry)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"Ошибка таймера ({kind}): {exc}")
+            timeout = 0.5
+            if next_at is not None:
+                timeout = max(0.05, min(0.5, next_at - time.time()))
+            stop_event.wait(timeout)
+
+    def _run_timer_event(self, kind, entry):
+        action = entry.get("action")
+        title = entry.get("title") or entry.get("key") or ""
+        if kind == "warn":
+            if action == "reminder":
+                return
+            if action == "launch":
+                text = "До включения игры осталась минута."
+            elif action == "close_all":
+                text = "До выключения игр осталась минута."
+            else:
+                text = "До выключения игры осталась минута."
+            log(f"Таймер: напоминание — {text}")
+            self.respond(text)
+            return
+        if action == "reminder":
+            text = entry.get("text") or entry.get("title") or ""
+            phrase = format_reminder_phrase(text)
+            log(f"Таймер: напоминание — {phrase}")
+            self.respond(phrase)
+            return
+        if action == "close_all":
+            result = self.close_all()
+        elif action == "launch":
+            key = entry.get("key")
+            game = self.games.get(key) or {"title": title}
+            result = self.do_launch(key, game)
+        elif action == "close":
+            key = entry.get("key")
+            game = self.games.get(key)
+            result = self.do_close(key, game) if game is not None else f"{title} не запущена."
+        else:
+            return
+        log(f"Таймер сработал: {action} {title}")
+        self.respond(result)
+
+    def _maybe_timer_request(self, tokens):
+        clean_tokens, _wake = self._strip_wake_tokens(list(tokens))
+        parsed = extract_timer_delay(clean_tokens)
+        if not parsed:
+            return None
+        delay_sec, remaining, _delay_phrase = parsed
+        delay_text = format_delay_ru(delay_sec)
+        remind_idx = None
+        for idx, tok in enumerate(remaining):
+            if tok.startswith("напомн"):
+                remind_idx = idx
+                break
+        if remind_idx is not None:
+            words = [t for i, t in enumerate(remaining) if i != remind_idx]
+            while words and words[0] in (
+                "мне", "пожалуйста", "что", "чтобы", "о", "об", "про", "насчет", "том",
+            ):
+                words.pop(0)
+            text = " ".join(words).strip()
+            if not text:
+                return self.respond(f"О чём напомнить через {delay_text}?")
+            if self.dry_run:
+                return self.respond(
+                    f"[dry-run] Через {delay_text} напомню: {text}.", speak_text="",
+                )
+            self._schedule_reminder(text, delay_sec)
+            log(f"Команда: напоминание «{text}» через {delay_text}")
+            return self.respond(f"Хорошо. Напомню через {delay_text}: {text}.")
+        verb_label = None
+        verb_index = None
+        for idx, tok in enumerate(remaining):
+            lab = self._classify_verb(tok)
+            if lab:
+                verb_label, verb_index = lab, idx
+                break
+        if verb_label not in ("launch", "close"):
+            return None
+        rest_raw = remaining[:verb_index] + remaining[verb_index + 1:]
+        query_raw = " ".join(rest_raw).strip()
+        query = " ".join(t for t in rest_raw if t not in FILLERS).strip()
+
+        if verb_label == "launch":
+            if not query:
+                return self.respond(f"Какую игру запустить через {delay_text}?")
+            match, score, _others = match_game(query, self.games)
+            if match is None and query_raw and query_raw != query:
+                match, score, _others = match_game(query_raw, self.games)
+            if match is None:
+                return self.respond(f"Не нашла игру «{query_raw or query}».")
+            key = match["key"]
+            game = match["game"]
+            title = game.get("title", key)
+            if game.get("installed") is False:
+                return self.respond(f"Игра {title} не установлена.")
+            if self.dry_run:
+                return self.respond(f"[dry-run] Через {delay_text} запущу игру {title}.", speak_text="")
+            self._schedule_game_timer("launch", key, title, delay_sec)
+            log(f"Команда: {query_raw} -> launch {title} через {delay_text}")
+            return self.respond(f"Хорошо. Запущу {title} через {delay_text}.")
+
+        if query in ("все", "всё"):
+            if self.dry_run:
+                return self.respond(f"[dry-run] Через {delay_text} закрою все игры.", speak_text="")
+            self._schedule_game_timer("close_all", "", "все игры", delay_sec)
+            return self.respond(f"Хорошо. Закрою все игры через {delay_text}.")
+        if not query:
+            running = self.running_games()
+            if not running:
+                return self.respond(
+                    f"Сейчас ничего не запущено. Скажи, какую игру выключить через {delay_text}."
+                )
+            if len(running) > 1:
+                names = ", ".join(g.get("title", k) for k, g in running)
+                return self.respond(
+                    f"Запущено несколько игр: {names}. Скажи, какую выключить через {delay_text}."
+                )
+            key, game = running[0]
+            title = game.get("title", key)
+        else:
+            match, score, _others = match_game(query, self.games)
+            if match is None and query_raw and query_raw != query:
+                match, score, _others = match_game(query_raw, self.games)
+            if match is None:
+                return self.respond(f"Не нашла игру «{query_raw or query}».")
+            key = match["key"]
+            game = match["game"]
+            title = game.get("title", key)
+        if self.dry_run:
+            return self.respond(f"[dry-run] Через {delay_text} закрою игру {title}.", speak_text="")
+        self._schedule_game_timer("close", key, title, delay_sec)
+        log(f"Команда: {query_raw or title} -> close {title} через {delay_text}")
+        return self.respond(f"Хорошо. Закрою {title} через {delay_text}.")
+
     def _emergency_cleanup(self):
         self.emergency_requested = True
         self.stop_requested = True
         self._awake_until = 0.0
+        self._stop_timers(clear_file=True)
         log("Экстренная команда «суицид»: закрываю игры и музыку, очищаю следы сеанса")
         for key, game in list(self.games.items()):
             if not isinstance(game, dict) or game.get("installed") is False:
@@ -4907,6 +5430,10 @@ class CommandProcessor:
             return None
 
         text = " ".join(tokens)
+
+        timer_response = self._maybe_timer_request(tokens)
+        if timer_response is not None:
+            return timer_response
 
         music_action = self._music_control_intent(tokens)
         if music_action is None and len(tokens) <= 3 and ("дальше" in tokens or "назад" in tokens):
@@ -5468,6 +5995,8 @@ def build_grammar(games, settings):
     for phrase in list(EXIT_PHRASES) + list(EMERGENCY_PHRASES):
         for tok in normalize_text(phrase).split():
             words.add(tok)
+    for tok in TIMER_GRAMMAR_WORDS:
+        words.add(tok)
     words.add("стоп")
     return json.dumps(sorted(words) + ["[unk]"], ensure_ascii=False)
 
@@ -5913,6 +6442,10 @@ def run_voice_mode(processor, model, KaldiRecognizer, device, debug):
         print(str(exc))
         print("Проверьте микрофон в настройках Windows или выберите устройство ключом --device N.")
         return 1
+    try:
+        processor.restore_timers()
+    except Exception as exc:  # noqa: BLE001
+        log(f"Не удалось восстановить таймеры: {exc}")
     installed = sum(1 for g in processor.games.values() if g.get("installed", True))
     wake = ", ".join(processor.settings.get("wake_words") or [])
     print("=" * 64)
