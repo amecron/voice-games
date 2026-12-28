@@ -44,6 +44,8 @@ GAMES_FILE = BASE_DIR / "games.json"
 HISTORY_FILE = BASE_DIR / "history.json"
 LOG_FILE = BASE_DIR / "voice_games.log"
 TIMERS_FILE = BASE_DIR / "timers.json"
+REMINDER_POPUP_SCRIPT = BASE_DIR / "reminder_popup.py"
+REMINDER_POPUP_DURATION_SEC = 30.0
 
 IS_WINDOWS = os.name == "nt"
 CREATE_NO_WINDOW = 0x08000000
@@ -82,7 +84,7 @@ DEFAULT_SETTINGS = {
     "speech_gender": "auto",
     "standby_mode": True,
     "standby_wake_on_command": False,
-    "standby_awake_sec": 10,
+    "standby_awake_sec": 30,
     "wake_ack": "Слушаю",
     "auto_listen": True,
     "ignored_keys": [],
@@ -3568,6 +3570,14 @@ def start_work_app(app_id, app):
         return True, f"{title} уже открыта."
     args = [str(a) for a in (app.get("args") or []) if str(a).strip()]
     workdir = str(app.get("workdir") or Path(target).parent)
+    if Path(target).suffix.lower() == ".lnk":
+        try:
+            os.startfile(target)
+        except Exception as exc:  # noqa: BLE001
+            log(f"Ошибка открытия ярлыка {title}: {exc}")
+            return False, f"Не удалось открыть {title}."
+        log(f"Открываю ярлык: {title} ({target})")
+        return True, f"{title} открыта."
     flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP if IS_WINDOWS else 0
     try:
         subprocess.Popen(
@@ -4209,7 +4219,10 @@ TIMER_MINUTE_TOKENS = {"минута", "минуты", "минут", "минут
 TIMER_SECOND_TOKENS = {"секунда", "секунды", "секунд", "секунду", "секундочку", "сек"}
 TIMER_GRAMMAR_WORDS = (
     ["через", "полчаса", "полчасика", "полминуты", "полтора", "полторы", "пол",
-     "напомни", "напомнить", "напоминание", "напоминай", "напомню"]
+     "напомни", "напомнить", "напоминание", "напоминай", "напомню",
+     "помни", "помните", "помнить",
+     "таймер", "таймера", "таймеры", "таймерчик", "поставь", "поставьте",
+     "заведи", "создай", "установи", "на"]
     + sorted(TIMER_NUMBER_WORDS)
     + sorted(TIMER_HOUR_TOKENS)
     + sorted(TIMER_MINUTE_TOKENS)
@@ -4234,6 +4247,38 @@ def format_reminder_phrase(text):
     return f"Напоминание: {clean}."
 
 
+def show_reminder_popup(text, duration=REMINDER_POPUP_DURATION_SEC):
+    """Показывает всплывающее окно напоминания в правом верхнем углу экрана."""
+    if os.environ.get("VOICE_GAMES_NO_POPUP"):
+        return False
+    text = str(text or "").strip()
+    if not text:
+        return False
+    script = REMINDER_POPUP_SCRIPT
+    if not script.is_file():
+        log("Окно напоминания: не найден reminder_popup.py")
+        return False
+    python = Path(sys.executable)
+    if IS_WINDOWS:
+        pythonw = python.with_name("pythonw.exe")
+        if pythonw.is_file():
+            python = pythonw
+    try:
+        subprocess.Popen(
+            [str(python), str(script), "--text", text,
+             "--duration", str(float(duration or REMINDER_POPUP_DURATION_SEC))],
+            cwd=str(BASE_DIR),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW if IS_WINDOWS else 0,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(f"Окно напоминания: не удалось показать — {exc}")
+        return False
+    return True
+
+
 def _ru_plural(n, one, few, many):
     n = abs(int(round(float(n))))
     if n % 10 == 1 and n % 100 != 11:
@@ -4251,17 +4296,18 @@ def format_delay_ru(seconds):
     if hours:
         parts.append(f"{hours} {_ru_plural(hours, 'час', 'часа', 'часов')}")
     if minutes:
-        parts.append(f"{minutes} {_ru_plural(minutes, 'минута', 'минуты', 'минут')}")
+        parts.append(f"{minutes} {_ru_plural(minutes, 'минуту', 'минуты', 'минут')}")
     if secs and not hours:
-        parts.append(f"{secs} {_ru_plural(secs, 'секунда', 'секунды', 'секунд')}")
+        parts.append(f"{secs} {_ru_plural(secs, 'секунду', 'секунды', 'секунд')}")
     return " ".join(parts) or "0 секунд"
 
 
-def extract_timer_delay(tokens):
-    """Ищет «через <время>» и возвращает (секунды, остальные_токены, фрагмент) или None."""
+def extract_timer_delay(tokens, keyword="через"):
+    """Ищет «<keyword> <время>» (по умолчанию «через <время>») и возвращает (секунды, остальные_токены, фрагмент) или None."""
     tokens = list(tokens or [])
+    keyword = normalize_text(str(keyword or "через")).strip() or "через"
     for start, word in enumerate(tokens):
-        if word != "через":
+        if word != keyword:
             continue
         i = start + 1
         total = 0.0
@@ -4615,6 +4661,10 @@ class CommandProcessor:
         self._last_query = ""
         self._last_action = None
         self._awake_until = 0.0
+        self._awake_ctx = False
+        self._wake_refine_skip_until = 0.0
+        self._pending_reminder = None
+        self._followup_nosleep = False
         self._pending_categories = []
         self._pending_categories_until = 0.0
         self.activities = self._activities_data(data)
@@ -5209,34 +5259,39 @@ class CommandProcessor:
             return 0.0
         if text == wake:
             return 1.0
-        if len(wake) < 4 or abs(len(text) - len(wake)) > 2:
+        max_diff = 3 if len(wake) >= 6 else 2
+        if len(wake) < 4 or abs(len(text) - len(wake)) > max_diff:
             return 0.0
         ratio = SequenceMatcher(None, text, wake).ratio()
-        return ratio if ratio >= 0.72 else 0.0
+        return ratio if ratio >= 0.65 else 0.0
 
     def _wake_prefix_len(self, tokens):
         """Длина кодового слова в начале фразы (0 — кодового слова нет).
 
-        Понимает варианты распознавания («жарвис», «дарвис», «джарвиз»), склейку
+        Понимает варианты распознавания («жарвис», «дарвис», «джарвиз», «джар»), склейку
         «джар вис» и слова-обращения перед ним («эй», «слушай», «окей»).
         """
         wake_words = self._wake_words_norm()
         if not wake_words or not tokens:
             return 0
         noise = ("эй", "слушай", "окей", "ок", "хэй", "хей", "а", "ну", "алло",
-                 "пожалуйста", "привет")
+                 "пожалуйста", "привет", "и", "о", "об", "в", "во", "э", "эм", "м",
+                 "вот", "да", "так", "хм", "мм", "ой", "ох")
         i = 0
         while i < len(tokens) and i < 2 and tokens[i] in noise:
             i += 1
         if i >= len(tokens):
             return 0
         for wake in wake_words:
-            if self._wake_score(tokens[i], wake) > 0:
-                return i + 1
+            single = self._wake_score(tokens[i], wake)
+            joined_score = 0.0
             if i + 1 < len(tokens):
                 joined = tokens[i] + tokens[i + 1]
-                if self._wake_score(joined, wake) >= 0.82:
-                    return i + 2
+                joined_score = self._wake_score(joined, wake)
+            if joined_score >= 0.82 and joined_score > single:
+                return i + 2
+            if single > 0:
+                return i + 1
         return 0
 
     def _strip_wake_tokens(self, tokens):
@@ -5245,23 +5300,40 @@ class CommandProcessor:
         if n <= 0:
             return tokens, False
         rest = tokens[n:]
+        while rest:
+            more = self._wake_prefix_len(rest)
+            if more <= 0:
+                break
+            rest = rest[more:]
         while rest and rest[0] in ("эй", "слушай", "пожалуйста", "окей", "ок"):
             rest = rest[1:]
         return rest, True
 
     def _in_awake_window(self):
+        if self._awake_ctx:
+            return True
         return self._awake_until > time.time()
 
     def _set_awake(self, reason):
-        sec = float(self.settings.get("standby_awake_sec", 10) or 10)
+        sec = float(self.settings.get("standby_awake_sec", 30) or 30)
         self._awake_until = time.time() + max(1.0, sec)
         log(f"Просыпаюсь ({reason}) — слушаю команду")
 
     def _after_command_sleep(self):
+        self._pending_reminder = None
+        self._followup_nosleep = False
         if self._awake_until:
             self._awake_until = 0.0
             if self.settings.get("standby_mode", True):
                 log("Команда выполнена — режим ожидания")
+
+    def _finish_response_sleep(self):
+        if self._followup_nosleep:
+            self._followup_nosleep = False
+            sec = float(self.settings.get("standby_awake_sec", 30) or 30)
+            self._awake_until = max(self._awake_until, time.time() + max(1.0, sec))
+            return
+        self._after_command_sleep()
 
     def _has_command_keyword(self, tokens):
         checked = 0
@@ -5284,11 +5356,12 @@ class CommandProcessor:
             now = time.time()
             if self._awake_until:
                 if now < self._awake_until:
-                    if wake_present:
-                        sec = float(self.settings.get("standby_awake_sec", 10) or 10)
-                        self._awake_until = now + max(1.0, sec)
+                    sec = float(self.settings.get("standby_awake_sec", 30) or 30)
+                    self._awake_until = now + max(1.0, sec)
                     return True
                 self._awake_until = 0.0
+                self._pending_reminder = None
+                self._followup_nosleep = False
                 log("Время ожидания вышло — режим ожидания")
             if wake_present:
                 self._set_awake("кодовое слово")
@@ -5408,18 +5481,109 @@ class CommandProcessor:
 
     def process_utterance(self, vosk_text, audio=None):
         vosk_text = str(vosk_text or "").strip()
-        if not vosk_text:
-            return None
         tokens = normalize_text(vosk_text).split()
-        if not tokens:
+        if tokens and self._standby_gate(tokens):
+            prev_awake_ctx = self._awake_ctx
+            self._awake_ctx = True
+            try:
+                return self._process_awake_utterance(vosk_text, tokens, audio)
+            finally:
+                self._awake_ctx = prev_awake_ctx
+        if not audio:
             return None
-        if not self._standby_gate(tokens):
+        if tokens and len(tokens) <= 4 and self.settings.get("standby_mode", True):
+            log(f"Vosk (сон): {vosk_text}")
+        refined = self._wake_gigaam_refine(tokens, audio)
+        if not refined:
             return None
-        log(f"Vosk: {vosk_text}")
+        refined_tokens = normalize_text(refined).split()
+        if not refined_tokens:
+            return None
+        if not self._standby_gate(refined_tokens):
+            if len(refined_tokens) <= 4:
+                log(f"GigaAM (сон): {refined}")
+            self._wake_refine_skip_until = time.time() + 5.0
+            return None
+        prev_awake_ctx = self._awake_ctx
+        self._awake_ctx = True
+        try:
+            return self._process_awake_utterance(refined, refined_tokens, None, source="GigaAM")
+        finally:
+            self._awake_ctx = prev_awake_ctx
+
+    @staticmethod
+    def _audio_rms(audio):
+        try:
+            import numpy as np
+            data = np.frombuffer(audio, dtype=np.int16).astype(np.float32)
+            if data.size == 0:
+                return 0.0
+            return float(np.sqrt(np.mean(data * data)))
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    def _looks_like_wake(self, tokens):
+        """Грубая проверка: может ли фраза быть плохо расслышанным кодовым словом."""
+        wake_words = self._wake_words_norm()
+        if not wake_words:
+            return False
+        candidates = [str(t) for t in tokens]
+        for first, second in zip(tokens, tokens[1:]):
+            candidates.append(first + second)
+        for cand in candidates:
+            if len(cand) < 3:
+                continue
+            for wake in wake_words:
+                if not wake:
+                    continue
+                if cand == wake:
+                    return True
+                wlen = len(wake)
+                if abs(len(cand) - wlen) > max(3, wlen // 2 + 1):
+                    continue
+                if SequenceMatcher(None, cand, wake).ratio() >= 0.45:
+                    return True
+        return False
+
+    def _wake_gigaam_refine(self, tokens, audio):
+        """В режиме сна перепроверяет короткую фразу через GigaAM (ловит плохо расслышанное кодовое слово)."""
+        if self.dry_run or self.gigaam is None or not audio:
+            return None
+        if not self.settings.get("use_gigaam", True):
+            return None
+        if time.time() < self._wake_refine_skip_until:
+            return None
+        if tokens:
+            if len(tokens) > 4:
+                return None
+            if not self._looks_like_wake(tokens):
+                return None
+        duration = len(audio) / 32000.0
+        max_duration = 5.0 if tokens else 3.0
+        if duration < 0.2 or duration > max_duration:
+            return None
+        if self._audio_rms(audio) < 50.0:
+            return None
+        try:
+            refined = self.gigaam.transcribe(audio, timeout=10.0)
+        except TypeError:
+            refined = self.gigaam.transcribe(audio)
+        except Exception as exc:  # noqa: BLE001
+            log(f"GigaAM (сон): ошибка — {exc}")
+            self._wake_refine_skip_until = time.time() + 5.0
+            return None
+        if not refined:
+            self._wake_refine_skip_until = time.time() + 5.0
+            return None
+        refined = str(refined).strip()
+        return refined or None
+
+    def _process_awake_utterance(self, vosk_text, tokens, audio=None, source="Vosk"):
+        log(f"{source}: {vosk_text}")
         if self._is_emergency_tokens(tokens):
             response = self.process(vosk_text)
             if response:
-                self._after_command_sleep()
+                self._finish_response_sleep()
             return response
         if self.settings.get("standby_mode", True):
             rest, wake_only = self._strip_wake_tokens(tokens)
@@ -5439,8 +5603,13 @@ class CommandProcessor:
         if refined and self._is_emergency_tokens(normalize_text(refined).split()):
             response = self.process(refined)
             if response:
-                self._after_command_sleep()
+                self._finish_response_sleep()
             return response
+        if self._pending_reminder:
+            pending_response = self._maybe_pending_reminder_reply(refined or vosk_text)
+            if pending_response is not None:
+                self._finish_response_sleep()
+                return pending_response
         if refined:
             if (audio and normalize_text(refined) != normalize_text(vosk_text)
                     and self._only_verb_without_game(refined)):
@@ -5448,18 +5617,61 @@ class CommandProcessor:
                     log(f"Vosk-fallback: беру вариант Vosk «{vosk_text}»")
                     alt = self.process_multi(vosk_text)
                     if alt:
-                        self._after_command_sleep()
+                        self._finish_response_sleep()
                         return alt
             response = self.process_multi(refined)
             if response:
-                self._after_command_sleep()
+                self._finish_response_sleep()
                 return response
             if normalize_text(refined) == normalize_text(vosk_text):
                 return None
         response = self.process(vosk_text)
         if response:
-            self._after_command_sleep()
+            self._finish_response_sleep()
         return response
+
+    def _maybe_pending_reminder_reply(self, text):
+        pending = self._pending_reminder
+        if not pending:
+            return None
+        if time.time() > float(pending.get("until") or 0):
+            self._pending_reminder = None
+            return None
+        tokens = normalize_text(text).split()
+        tokens, _wake = self._strip_wake_tokens(tokens)
+        if not tokens:
+            return None
+        delay_sec = float(pending.get("delay_sec") or 0.0)
+        delay_text = format_delay_ru(delay_sec)
+        if (any(tok.startswith(("напомн", "напоми", "помни", "таймер")) for tok in tokens)
+                and (extract_timer_delay(tokens) or extract_timer_delay(tokens, "на"))):
+            self._pending_reminder = None
+            return None
+        cancel_words = ("отмена", "отмени", "отменить", "отмените", "забудь", "забудьте", "ничего")
+        if tokens[0] in cancel_words or tokens[:2] == ["не", "надо"]:
+            self._pending_reminder = None
+            log("Команда: напоминание отменено")
+            return self.respond("Хорошо, отменяю напоминание.")
+        words = list(tokens)
+        while words and (
+            words[0] in ("мне", "пожалуйста", "что", "чтобы", "чтоб", "это", "ну", "а", "и", "о", "про")
+            or words[0].startswith(("напомн", "напоми"))
+        ):
+            words.pop(0)
+        reminder_text = " ".join(words).strip()
+        if not reminder_text:
+            sec = float(self.settings.get("standby_awake_sec", 30) or 30)
+            pending["until"] = time.time() + max(1.0, sec)
+            self._followup_nosleep = True
+            return self.respond(f"О чём напомнить через {delay_text}?")
+        self._pending_reminder = None
+        if self.dry_run:
+            return self.respond(
+                f"[dry-run] Через {delay_text} напомню: {reminder_text}.", speak_text="",
+            )
+        self._schedule_reminder(reminder_text, delay_sec)
+        log(f"Команда: напоминание «{reminder_text}» через {delay_text}")
+        return self.respond(f"Хорошо. Напомню через {delay_text}: {reminder_text}.")
 
     def _probe_vosk_fallback(self, text):
         """Проверяет, даёт ли Vosk-вариант уверенную команду launch/close (без выполнения)."""
@@ -5868,6 +6080,7 @@ class CommandProcessor:
             text = entry.get("text") or entry.get("title") or ""
             phrase = format_reminder_phrase(text)
             log(f"Таймер: напоминание — {phrase}")
+            show_reminder_popup(phrase)
             self.respond(phrase)
             return
         if action == "close_all":
@@ -6043,24 +6256,57 @@ class CommandProcessor:
 
     def _maybe_timer_request(self, tokens):
         clean_tokens, _wake = self._strip_wake_tokens(list(tokens))
+        has_timer_word = any(tok.startswith("таймер") for tok in clean_tokens)
+        has_remind_word = any(
+            tok.startswith(("напомн", "напоми", "помни")) for tok in clean_tokens
+        )
         parsed = extract_timer_delay(clean_tokens)
+        if not parsed and (has_timer_word or has_remind_word):
+            parsed = extract_timer_delay(clean_tokens, "на")
         if not parsed:
             return None
         delay_sec, remaining, _delay_phrase = parsed
         delay_text = format_delay_ru(delay_sec)
         remind_idx = None
+        remind_span = 1
         for idx, tok in enumerate(remaining):
-            if tok.startswith("напомн"):
+            if tok.startswith(("напомн", "напоми")):
                 remind_idx = idx
                 break
-        if remind_idx is not None:
-            words = [t for i, t in enumerate(remaining) if i != remind_idx]
+            if tok.startswith("помни"):
+                remind_idx = idx
+                if idx > 0 and remaining[idx - 1] == "на":
+                    remind_idx = idx - 1
+                    remind_span = 2
+                break
+        timer_idx = None
+        if remind_idx is None:
+            for idx, tok in enumerate(remaining):
+                if tok.startswith("таймер"):
+                    timer_idx = idx
+                    break
+        if remind_idx is not None or timer_idx is not None:
+            if remind_idx is not None:
+                words = [
+                    t for i, t in enumerate(remaining)
+                    if not (remind_idx <= i < remind_idx + remind_span)
+                ]
+            else:
+                words = [t for i, t in enumerate(remaining) if i != timer_idx]
             while words and words[0] in (
-                "мне", "пожалуйста", "что", "чтобы", "о", "об", "про", "насчет", "том",
+                "мне", "пожалуйста", "что", "чтобы", "чтоб", "о", "об", "про", "насчет", "том",
+                "ка", "поставь", "поставьте", "ставь", "заведи", "создай", "установи",
+                "включи", "запусти", "на", "и", "а",
             ):
                 words.pop(0)
             text = " ".join(words).strip()
             if not text:
+                sec = float(self.settings.get("standby_awake_sec", 30) or 30)
+                self._pending_reminder = {
+                    "delay_sec": float(delay_sec),
+                    "until": time.time() + max(1.0, sec),
+                }
+                self._followup_nosleep = True
                 return self.respond(f"О чём напомнить через {delay_text}?")
             if self.dry_run:
                 return self.respond(
@@ -6916,6 +7162,10 @@ class VoiceListener:
         self.device_name = "?"
         self.last_partial = ""
         self.utterance = bytearray()
+        self._audio_queue = queue.Queue(maxsize=240)
+        self._capture_thread = None
+        self._capture_stop = None
+        self._capture_blocksize = 4000
         settings = getattr(processor, "settings", None) or {}
         self._mic_setting_key = (settings.get("mic_device"), settings.get("mic_device_name"))
 
@@ -6935,6 +7185,8 @@ class VoiceListener:
             self.stream = stream
             self.native_rate = 16000
             self.need_resample = False
+            self._capture_blocksize = 4000
+            self._start_capture()
             return
         except Exception as first_error:  # noqa: BLE001
             try:
@@ -6942,18 +7194,84 @@ class VoiceListener:
                 info = sd.query_devices(dev, "input")
                 self.device_name = info.get("name", "?")
                 native = int(round(info.get("default_samplerate") or 48000))
-                stream = sd.RawInputStream(samplerate=native, blocksize=max(1024, int(native * 0.25)),
+                capture_blocksize = max(1024, int(native * 0.25))
+                stream = sd.RawInputStream(samplerate=native, blocksize=capture_blocksize,
                                            device=dev, dtype="int16", channels=1)
                 stream.start()
                 self.stream = stream
                 self.native_rate = native
                 self.need_resample = native != 16000
+                self._capture_blocksize = capture_blocksize
+                self._start_capture()
             except Exception as second_error:  # noqa: BLE001
                 raise RuntimeError(
                     f"Не удалось открыть микрофон: {second_error} (первая попытка: {first_error})"
                 )
 
+    def _start_capture(self):
+        self._stop_capture()
+        stop_event = threading.Event()
+        self._capture_stop = stop_event
+        thread = threading.Thread(
+            target=self._capture_loop, args=(stop_event,), name="mic-capture", daemon=True,
+        )
+        self._capture_thread = thread
+        thread.start()
+
+    def _stop_capture(self):
+        stop_event = getattr(self, "_capture_stop", None)
+        if stop_event is not None:
+            stop_event.set()
+        thread = getattr(self, "_capture_thread", None)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        self._capture_stop = None
+        self._capture_thread = None
+
+    def _capture_loop(self, stop_event):
+        while not stop_event.is_set():
+            stream = self.stream
+            if stream is None:
+                break
+            try:
+                data, _overflow = stream.read(self._capture_blocksize)
+            except Exception:
+                if stop_event.is_set():
+                    break
+                time.sleep(0.03)
+                continue
+            raw = bytes(data)
+            if self.need_resample:
+                raw = resample_int16(raw, self.native_rate, 16000)
+            if not raw:
+                continue
+            try:
+                self._audio_queue.put_nowait(raw)
+            except queue.Full:
+                try:
+                    self._audio_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._audio_queue.put_nowait(raw)
+                except queue.Full:
+                    pass
+
+    def _flush_audio_queue(self):
+        while True:
+            try:
+                self._audio_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _next_audio_block(self, timeout=0.2):
+        try:
+            return self._audio_queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
     def close(self):
+        self._stop_capture()
         try:
             if self.stream is not None:
                 self.stream.stop()
@@ -6964,6 +7282,7 @@ class VoiceListener:
     def _switch_input_device(self, new_device):
         """Переоткрывает поток записи на другом микрофоне (при сбое возвращает прежний)."""
         old_device = self.device
+        self._stop_capture()
         old_stream, self.stream = self.stream, None
         if old_stream is not None:
             try:
@@ -6984,6 +7303,7 @@ class VoiceListener:
                 raise
             return False
         self.utterance.clear()
+        self._flush_audio_queue()
         log(f"Микрофон: теперь слушаю «{self.device_name}»")
         return True
 
@@ -7008,16 +7328,11 @@ class VoiceListener:
         else:
             self.recognizer = self._new_recognizer()
         self.utterance = bytearray()
-        end = time.time() + seconds
-        while time.time() < end:
-            try:
-                self.stream.read(4000 if not self.need_resample else int(self.native_rate * 0.1))
-            except Exception:
-                break
+        self._flush_audio_queue()
 
     def _handle_text(self, text, audio=None):
         text = text.strip()
-        if not text:
+        if not text and not audio:
             return
         self.processor.reload_if_changed()
         response = self.processor.process_utterance(text, audio)
@@ -7025,7 +7340,6 @@ class VoiceListener:
             self._reset_after_speech()
 
     def run(self):
-        blocksize = 4000
         max_utterance = 16000 * 2 * 30
         try:
             while not self.processor.stop_requested:
@@ -7042,10 +7356,9 @@ class VoiceListener:
                         self._maybe_switch_microphone()
                     except Exception as exc:  # noqa: BLE001
                         log(f"Микрофон: ошибка смены устройства: {exc}")
-                data, _overflow = self.stream.read(blocksize)
-                raw = bytes(data)
-                if self.need_resample:
-                    raw = resample_int16(raw, self.native_rate, 16000)
+                raw = self._next_audio_block(timeout=0.2)
+                if not raw:
+                    continue
                 if len(self.utterance) + len(raw) > max_utterance:
                     del self.utterance[: len(self.utterance) // 2]
                 self.utterance.extend(raw)

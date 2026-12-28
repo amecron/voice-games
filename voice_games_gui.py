@@ -165,7 +165,7 @@ GUI_DEFAULT_SETTINGS = {
     "require_wake_word": False,
     "standby_mode": True,
     "standby_wake_on_command": False,
-    "standby_awake_sec": 10,
+    "standby_awake_sec": 30,
     "wake_ack": "Слушаю",
     "auto_listen": True,
     "ignored_keys": [],
@@ -996,7 +996,7 @@ class VoiceGamesApp:
         self.var_standby_mode = tk.BooleanVar(value=True)
         self.var_standby_wake = tk.BooleanVar(value=False)
         self.var_require_wake = tk.BooleanVar(value=False)
-        self.var_awake_sec = tk.StringVar(value="10")
+        self.var_awake_sec = tk.StringVar(value="30")
         self.var_wake_ack = tk.StringVar(value="Слушаю")
         self.var_auto_listen = tk.BooleanVar(value=True)
         self.var_voice_reply = tk.BooleanVar(value=True)
@@ -1382,11 +1382,7 @@ class VoiceGamesApp:
         self.var_act_aliases = tk.StringVar()
         self.var_act_close_games = tk.BooleanVar(value=True)
         self.var_act_play_music = tk.BooleanVar(value=False)
-        self.var_act_app_title = tk.StringVar()
-        self.var_act_app_path = tk.StringVar()
-        self.var_act_custom_app = tk.StringVar()
         self.act_app_vars = {}
-        self.custom_app_label_to_id = {}
         self.editing_activity = None
         self._act_tree_guard = False
 
@@ -1409,7 +1405,7 @@ class VoiceGamesApp:
         apps_box = tk.Frame(right, bg=CARD)
         apps_box.pack(fill="x")
         self.act_apps_canvas = tk.Canvas(
-            apps_box, bg=CARD, highlightthickness=0, bd=0, height=170, borderwidth=0,
+            apps_box, bg=CARD, highlightthickness=0, bd=0, height=190, borderwidth=0,
         )
         apps_scrollbar = ttk.Scrollbar(apps_box, orient="vertical", command=self.act_apps_canvas.yview, style="Vertical.TScrollbar")
         self.act_apps_canvas.configure(yscrollcommand=apps_scrollbar.set)
@@ -1422,18 +1418,14 @@ class VoiceGamesApp:
 
         custom_add_row = ttk.Frame(right, style="Card.TFrame")
         custom_add_row.pack(fill="x", pady=(8, 0))
-        ttk.Label(custom_add_row, text="Своя программа:", style="Card.TLabel").pack(side="left")
-        ttk.Entry(custom_add_row, textvariable=self.var_act_app_title, width=14).pack(side="left", padx=(6, 6))
-        ttk.Entry(custom_add_row, textvariable=self.var_act_app_path).pack(side="left", fill="x", expand=True)
-        ttk.Button(custom_add_row, text="Обзор…", command=self._pick_app_exe).pack(side="left", padx=(6, 0))
-        ttk.Button(custom_add_row, text="Добавить", command=self._add_custom_app, style="Accent.TButton").pack(side="left", padx=(6, 0))
-
-        custom_row = ttk.Frame(right, style="Card.TFrame")
-        custom_row.pack(fill="x", pady=(8, 0))
-        ttk.Label(custom_row, text="Свои программы:", style="Card.TLabel").pack(side="left")
-        self.act_custom_combo = ttk.Combobox(custom_row, textvariable=self.var_act_custom_app, state="readonly", width=32)
-        self.act_custom_combo.pack(side="left", padx=(8, 8))
-        ttk.Button(custom_row, text="Удалить", command=self._remove_custom_app).pack(side="left")
+        self.btn_add_custom_program = ttk.Button(
+            custom_add_row, text="+ Добавить свою программу…", command=self._open_add_program_dialog,
+        )
+        self.btn_add_custom_program.pack(side="left")
+        ttk.Label(
+            custom_add_row, text="любой .exe или ярлык — появится в списке выше с пометкой «(своя)»",
+            style="Muted.TLabel",
+        ).pack(side="left", padx=(8, 0))
 
         self.var_act_close_games.set(True)
         ttk.Checkbutton(
@@ -1509,7 +1501,6 @@ class VoiceGamesApp:
         self.var_act_play_music.set(False)
         for _app_id, var in list(self.act_app_vars.items()):
             var.set(False)
-        self._refresh_custom_apps_combo()
         self._set_act_hint("Список пуст — создайте новую деятельность кнопкой «Новая».")
 
     def _on_activity_select(self, _event=None):
@@ -1533,73 +1524,157 @@ class VoiceGamesApp:
             widget.destroy()
         self.act_app_vars = {}
         catalog = self._gui_app_catalog()
-        for app_id, app in catalog.items():
+        ordered = sorted(catalog.items(), key=lambda kv: not bool((kv[1] or {}).get("custom")))
+        for app_id, app in ordered:
             var = tk.BooleanVar(value=app_id in selected)
             var.trace_add("write", lambda *_: self._on_act_apps_changed())
             self.act_app_vars[app_id] = var
             title = app.get("title") or app_id
             status = "" if app.get("installed") else " — не установлена"
-            custom = " (своя)" if app.get("custom") else ""
-            ttk.Checkbutton(
-                self.act_apps_inner, text=f"{title}{custom}{status}", variable=var, style="Card.TCheckbutton",
-            ).pack(anchor="w", padx=2, pady=1)
+            if app.get("custom"):
+                row = tk.Frame(self.act_apps_inner, bg=CARD)
+                row.pack(fill="x", anchor="w")
+                ttk.Checkbutton(
+                    row, text=f"{title} (своя){status}", variable=var, style="Card.TCheckbutton",
+                ).pack(side="left", anchor="w", padx=2, pady=1)
+                ttk.Button(
+                    row, text="Удалить", width=8,
+                    command=lambda a=str(app_id): self._remove_custom_app(a),
+                ).pack(side="right", padx=(6, 2), pady=1)
+                target = str(app.get("target") or "")
+                if target:
+                    shown = target if len(target) <= 64 else "…" + target[-61:]
+                    ttk.Label(self.act_apps_inner, text=f"      {shown}", style="Muted.TLabel").pack(anchor="w")
+            else:
+                ttk.Checkbutton(
+                    self.act_apps_inner, text=f"{title}{status}", variable=var, style="Card.TCheckbutton",
+                ).pack(anchor="w", padx=2, pady=1)
         self.act_apps_inner.update_idletasks()
         self.act_apps_canvas.configure(scrollregion=self.act_apps_canvas.bbox("all"))
-        self._refresh_custom_apps_combo()
+        try:
+            self.act_apps_canvas.yview_moveto(0.0)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_act_apps_changed(self):
         self._set_act_hint("Есть изменения — нажмите «Сохранить деятельность».")
 
-    def _refresh_custom_apps_combo(self):
-        custom = self._custom_apps_map()
-        labels = []
-        self.custom_app_label_to_id = {}
-        for aid, raw in custom.items():
-            if not isinstance(raw, dict):
-                continue
-            title = str(raw.get("title") or aid)
-            labels.append(title)
-            self.custom_app_label_to_id[title] = aid
-        self.act_custom_combo.configure(values=labels)
-        current = str(self.var_act_custom_app.get())
-        if current not in labels:
-            self.var_act_custom_app.set(labels[0] if labels else "")
-
-    def _pick_app_exe(self):
-        path = filedialog.askopenfilename(
-            parent=self.root, title="Выберите программу (.exe)",
-            filetypes=[("Программы", "*.exe"), ("Все файлы", "*.*")],
-        )
-        if not path:
-            return
-        self.var_act_app_path.set(path)
-        if not str(self.var_act_app_title.get()).strip():
-            self.var_act_app_title.set(Path(path).stem)
-
     def _selected_activity_app_ids(self):
         return [app_id for app_id, var in self.act_app_vars.items() if var.get()]
 
-    def _add_custom_app(self):
-        title = str(self.var_act_app_title.get()).strip()
-        target = str(self.var_act_app_path.get()).strip().strip('"')
+    def _create_add_program_dialog(self):
+        """Диалог «Добавить свою программу». Возвращает (окно, функция-отправить)."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Добавить свою программу")
+        dlg.configure(bg=BG)
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        try:
+            dlg.grab_set()
+        except Exception:  # noqa: BLE001
+            pass
+        title_var = tk.StringVar()
+        path_var = tk.StringVar()
+        body = tk.Frame(dlg, bg=BG)
+        body.pack(fill="both", expand=True, padx=20, pady=16)
+        ttk.Label(body, text="Название программы", style="RootMuted.TLabel").pack(anchor="w")
+        title_entry = ttk.Entry(body, textvariable=title_var, width=54)
+        title_entry.pack(fill="x", pady=(3, 10))
+        ttk.Label(body, text="Файл программы", style="RootMuted.TLabel").pack(anchor="w")
+        path_row = ttk.Frame(body, style="TFrame")
+        path_row.pack(fill="x", pady=(3, 4))
+        path_entry = ttk.Entry(path_row, textvariable=path_var)
+        path_entry.pack(side="left", fill="x", expand=True)
+
+        def browse():
+            start = Path.home() / "Desktop"
+            path = filedialog.askopenfilename(
+                parent=dlg, title="Выберите программу",
+                initialdir=str(start) if start.is_dir() else None,
+                filetypes=[
+                    ("Программы (*.exe)", "*.exe"),
+                    ("Ярлыки (*.lnk)", "*.lnk"),
+                    ("Все файлы", "*.*"),
+                ],
+            )
+            if path:
+                path_var.set(path)
+                if not str(title_var.get()).strip():
+                    title_var.set(Path(path).stem)
+
+        ttk.Button(path_row, text="Обзор…", command=browse).pack(side="left", padx=(6, 0))
+        ttk.Label(
+            body,
+            text="Нажмите «Обзор…» и выберите .exe (или ярлык) — название подставится из имени файла, "
+                 "его можно поменять. Программа появится в списке «Программы» с пометкой «(своя)» "
+                 "и сразу отметится у этой деятельности.",
+            style="RootMuted.TLabel", wraplength=470, justify="left",
+        ).pack(anchor="w", pady=(2, 12))
+
+        def submit(_event=None):
+            title = str(title_var.get()).strip()
+            target = str(path_var.get()).strip().strip('"')
+            if not target:
+                messagebox.showerror("Своя программа", "Выберите файл программы — нажмите «Обзор…».", parent=dlg)
+                return
+            file_path = Path(target)
+            if not file_path.is_file():
+                messagebox.showerror("Своя программа", f"Файл не найден:\n{target}", parent=dlg)
+                return
+            if not title:
+                title = file_path.stem
+            if self._add_custom_app(title, target):
+                try:
+                    dlg.destroy()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        btns = ttk.Frame(body, style="TFrame")
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Добавить", style="Accent.TButton", command=submit).pack(side="right")
+        ttk.Button(btns, text="Отмена", command=dlg.destroy).pack(side="right", padx=(0, 8))
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.bind("<Return>", submit)
+        title_entry.focus_set()
+        try:
+            dlg.update_idletasks()
+            apply_dark_titlebar(dlg)
+            x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - dlg.winfo_reqwidth()) // 2)
+            y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - dlg.winfo_reqheight()) // 3)
+            dlg.geometry(f"+{x}+{y}")
+        except Exception:  # noqa: BLE001
+            pass
+        return dlg, submit
+
+    def _open_add_program_dialog(self):
+        dlg, _submit = self._create_add_program_dialog()
+        try:
+            dlg.wait_window()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _add_custom_app(self, title=None, target=None):
+        title = str(title or "").strip()
+        target = str(target or "").strip().strip('"')
         if not target:
-            messagebox.showerror("Активности", "Укажите путь к программе (.exe) — нажмите «Обзор…».", parent=self.root)
-            return
+            messagebox.showerror("Своя программа", "Укажите файл программы (.exe).", parent=self.root)
+            return False
         file_path = Path(target)
         if not file_path.is_file():
-            messagebox.showerror("Активности", f"Файл не найден:\n{target}", parent=self.root)
-            return
+            messagebox.showerror("Своя программа", f"Файл не найден:\n{target}", parent=self.root)
+            return False
         custom = self._custom_apps_map()
         for existing_id, raw in custom.items():
             if isinstance(raw, dict) and str(raw.get("target") or "").lower() == target.lower():
                 selected = set(self._selected_activity_app_ids())
                 selected.add(existing_id)
                 self._rebuild_activity_app_checks(selected=selected)
-                self._set_act_hint(f"Программа «{(raw or {}).get('title') or existing_id}» уже есть — отмечена.")
-                return
+                existing_title = str((raw or {}).get("title") or existing_id)
+                self._set_act_hint(f"Программа «{existing_title}» уже есть в списке — отметила её.")
+                return True
         if not title:
             title = file_path.stem
-            self.var_act_app_title.set(title)
+        processes = [file_path.name] if file_path.suffix.lower() == ".exe" else []
         n = 1
         while f"custom_app_{n}" in custom:
             n += 1
@@ -1609,26 +1684,24 @@ class VoiceGamesApp:
             "target": target,
             "args": [],
             "workdir": str(file_path.parent),
-            "processes": [file_path.name],
+            "processes": processes,
         }
         if not self._save_data():
             custom.pop(aid, None)
-            return
+            return False
         selected = set(self._selected_activity_app_ids())
         selected.add(aid)
-        self.var_act_app_title.set("")
-        self.var_act_app_path.set("")
         self._rebuild_activity_app_checks(selected=selected)
-        self._set_act_hint(f"Программа «{title}» добавлена в каталог и отмечена.")
+        self._set_act_hint(f"Программа «{title}» добавлена и отмечена — не забудьте «Сохранить деятельность».")
+        return True
 
-    def _remove_custom_app(self):
-        label = str(self.var_act_custom_app.get()).strip()
-        aid = self.custom_app_label_to_id.get(label)
-        if not aid:
-            return
+    def _remove_custom_app(self, app_id=None):
+        aid = str(app_id or "").strip()
         custom = self._custom_apps_map()
         raw = custom.get(aid)
-        title = str((raw or {}).get("title") or aid)
+        if not aid or not isinstance(raw, dict):
+            return
+        title = str(raw.get("title") or aid)
         if not messagebox.askyesno("Активности", f"Удалить программу «{title}» из списка своих?", parent=self.root):
             return
         acts_before = json.loads(json.dumps(self._activities_map(), ensure_ascii=False))
@@ -1794,7 +1867,7 @@ class VoiceGamesApp:
         row.pack(fill="x", pady=(8, 0))
         ttk.Label(row, text="Ждать команду после кодового слова, сек", style="Card.TLabel").pack(side="left")
         ttk.Spinbox(
-            row, from_=2, to=60, increment=1, textvariable=self.var_awake_sec, width=6, justify="center",
+            row, from_=2, to=300, increment=1, textvariable=self.var_awake_sec, width=6, justify="center",
         ).pack(side="left", padx=(10, 0))
         ack_row = ttk.Frame(card, style="Card.TFrame")
         ack_row.pack(fill="x", pady=(8, 0))
@@ -1860,6 +1933,7 @@ class VoiceGamesApp:
         )
         self.mic_combo.grid(row=0, column=1, sticky="ew", pady=4)
         self.mic_combo.bind("<<ComboboxSelected>>", self._on_audio_combo_selected)
+        self._lock_combo_wheel(self.mic_combo)
         ttk.Label(grid, text="Наушники / колонки", style="Card.TLabel").grid(
             row=1, column=0, sticky="w", padx=(0, 10), pady=4,
         )
@@ -1868,21 +1942,133 @@ class VoiceGamesApp:
         )
         self.output_combo.grid(row=1, column=1, sticky="ew", pady=4)
         self.output_combo.bind("<<ComboboxSelected>>", self._on_audio_combo_selected)
+        self._lock_combo_wheel(self.output_combo)
         row = ttk.Frame(card, style="Card.TFrame")
         row.pack(fill="x", pady=(6, 0))
         self.btn_refresh_audio = ttk.Button(
             row, text="Обновить список устройств", command=self._refresh_audio_choices,
         )
         self.btn_refresh_audio.pack(side="left")
+        self.btn_check_mic = ttk.Button(
+            row, text="Проверить микрофон", command=self._check_microphone,
+        )
+        self.btn_check_mic.pack(side="left", padx=(8, 0))
         self.audio_hint_label = ttk.Label(card, text="", style="Card.TLabel", wraplength=430, justify="left")
         self.audio_hint_label.pack(anchor="w", pady=(6, 0))
         ttk.Label(
             card,
             text="Выбор действует только для этого приложения: команды слушаются с выбранного микрофона, "
                  "а голосовые ответы звучат в выбранных наушниках или колонках. Настройки Windows, игр и "
-                 "Яндекс Музыки не меняются. Сохраняется сразу и применяется без перезапуска прослушивания.",
+                 "Яндекс Музыки не меняются. Сохраняется сразу и применяется без перезапуска прослушивания. "
+                 "«Проверить микрофон» слушает выбранный микрофон 1 секунду и показывает, слышит ли он вас "
+                 "(виртуальные устройства вроде Virtual Desktop Audio обычно молчат).",
             style="Muted.TLabel", wraplength=430, justify="left",
         ).pack(anchor="w", pady=(6, 0))
+
+    def _block_combo_wheel(self, event):
+        """Колёсико над выпадающим списком не меняет выбор, а листает страницу настроек."""
+        try:
+            self._on_mousewheel(event)
+        except Exception:  # noqa: BLE001
+            pass
+        return "break"
+
+    def _lock_combo_wheel(self, combo):
+        """Запрещает ttk-списку менять значение колёсиком (иначе выбор меняется незаметно при прокрутке)."""
+        try:
+            combo.bind("<MouseWheel>", self._block_combo_wheel)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _check_microphone(self):
+        """Слушает выбранный в списке микрофон ~1.2 с и показывает, есть ли сигнал."""
+        if getattr(self, "_mic_checking", False):
+            return
+        label = str(self.var_mic_device.get())
+        idx, name = self.audio_mic_map.get(label, (None, ""))
+        title = name or "по умолчанию (как в Windows)"
+        self._mic_checking = True
+        try:
+            self.btn_check_mic.configure(state="disabled")
+        except Exception:  # noqa: BLE001
+            pass
+        self._set_status(f"Проверяю микрофон: {title} — скажите пару слов…")
+        events = self.events
+
+        def worker():
+            result = {"ok": False, "rms": 0.0, "peak": 0.0, "error": "", "label": title}
+            stream = None
+            try:
+                import sounddevice as sd
+                import numpy as np
+                dev = idx
+                info = sd.query_devices(dev if dev is not None else sd.default.device[0], "input")
+                try:
+                    stream = sd.RawInputStream(samplerate=16000, blocksize=4000, device=dev,
+                                               dtype="int16", channels=1)
+                    stream.start()
+                    rate = 16000
+                except Exception:  # noqa: BLE001
+                    native = int(round(info.get("default_samplerate") or 48000)) or 48000
+                    rate = native
+                    stream = sd.RawInputStream(samplerate=native, blocksize=max(1024, int(native * 0.25)),
+                                               device=dev, dtype="int16", channels=1)
+                    stream.start()
+                chunks = []
+                for _ in range(5):
+                    data, _overflow = stream.read(int(rate * 0.25))
+                    chunks.append(bytes(data))
+                raw = b"".join(chunks)
+                x = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+                result["rms"] = float(np.sqrt((x * x).mean())) if x.size else 0.0
+                result["peak"] = float(np.abs(x).max()) if x.size else 0.0
+                result["ok"] = True
+            except Exception as exc:  # noqa: BLE001
+                result["error"] = str(exc)
+            finally:
+                if stream is not None:
+                    try:
+                        stream.stop()
+                        stream.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            events.put(("mic_check_done", result))
+
+        threading.Thread(target=worker, name="mic-check", daemon=True).start()
+
+    def _on_mic_check_done(self, result):
+        self._mic_checking = False
+        try:
+            self.btn_check_mic.configure(state="normal")
+        except Exception:  # noqa: BLE001
+            pass
+        result = result if isinstance(result, dict) else {}
+        title = str(result.get("label") or "микрофон")
+        if not result.get("ok"):
+            error = str(result.get("error") or "неизвестная ошибка")
+            self._set_status("Микрофон не открылся")
+            self._show_audio_result(f"Микрофон «{title}» не открылся: {error}")
+            return
+        rms = float(result.get("rms") or 0.0)
+        peak = float(result.get("peak") or 0.0)
+        if rms >= 30.0 and peak >= 150.0:
+            self._set_status("Микрофон слышит")
+            self._show_audio_result(
+                f"Микрофон «{title}» слышит: уровень {int(round(rms))} (пик {int(round(peak))})."
+            )
+        else:
+            self._set_status("Микрофон молчит")
+            self._show_audio_result(
+                f"Тишина: «{title}» ничего не слышит (уровень {int(round(rms))}). "
+                "Скажите что-нибудь громко во время проверки; если снова тишина — это виртуальное "
+                "устройство или микрофон выключен, выберите другое устройство."
+            )
+
+    def _show_audio_result(self, message):
+        try:
+            self.audio_hint_label.configure(text=message)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _audio_choice_list(self, items, kind, idx_value, name_value, devices_raw):
         """Строит варианты списка устройств, сопоставление «метка → (номер, название)» и выбор."""
@@ -2043,6 +2229,7 @@ class VoiceGamesApp:
         )
         self.engine_combo.grid(row=0, column=1, sticky="ew", pady=4)
         self.engine_combo.bind("<<ComboboxSelected>>", self._update_gender_hint)
+        self._lock_combo_wheel(self.engine_combo)
         ttk.Label(grid, text="Голос", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=4)
         self.voice_combo = ttk.Combobox(
             grid, textvariable=self.var_tts_voice, values=[label for _v, label in TTS_VOICES],
@@ -2050,6 +2237,7 @@ class VoiceGamesApp:
         )
         self.voice_combo.grid(row=1, column=1, sticky="ew", pady=4)
         self.voice_combo.bind("<<ComboboxSelected>>", self._on_voice_selected)
+        self._lock_combo_wheel(self.voice_combo)
         ttk.Label(grid, text="Склонение", style="Card.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 12), pady=4)
         self.gender_combo = ttk.Combobox(
             grid, textvariable=self.var_speech_gender, values=[label for _v, label in SPEECH_GENDERS],
@@ -2057,6 +2245,7 @@ class VoiceGamesApp:
         )
         self.gender_combo.grid(row=2, column=1, sticky="ew", pady=4)
         self.gender_combo.bind("<<ComboboxSelected>>", self._update_gender_hint)
+        self._lock_combo_wheel(self.gender_combo)
         ttk.Label(grid, text="Темп речи", style="Card.TLabel").grid(row=3, column=0, sticky="w", padx=(0, 12), pady=4)
         rate_row = ttk.Frame(grid, style="Card.TFrame")
         rate_row.grid(row=3, column=1, sticky="w", pady=4)
@@ -3192,6 +3381,8 @@ class VoiceGamesApp:
                     ok, error = event[1], event[2]
                     voice = event[3] if len(event) > 3 else None
                     self._on_tts_result(ok, error, voice)
+                elif kind == "mic_check_done":
+                    self._on_mic_check_done(event[1] if len(event) > 1 else {})
                 elif kind == "voice_record_done":
                     (
                         _, name, target_path, stdout_text, stderr_text,
@@ -3873,8 +4064,8 @@ class VoiceGamesApp:
         self.var_standby_mode.set(bool(settings.get("standby_mode", True)))
         self.var_standby_wake.set(bool(settings.get("standby_wake_on_command", False)))
         self.var_require_wake.set(bool(settings.get("require_wake_word", False)))
-        awake = int(self._num(settings.get("standby_awake_sec", 10), 10))
-        self.var_awake_sec.set(str(min(60, max(2, awake))))
+        awake = int(self._num(settings.get("standby_awake_sec", 30), 30))
+        self.var_awake_sec.set(str(min(300, max(2, awake))))
         self.var_wake_ack.set(str(settings.get("wake_ack", "Слушаю") or ""))
         self.var_auto_listen.set(bool(settings.get("auto_listen", True)))
         words = settings.get("wake_words")
@@ -3998,8 +4189,8 @@ class VoiceGamesApp:
         try:
             awake = int(float(str(self.var_awake_sec.get()).strip().replace(",", ".")))
         except (tk.TclError, TypeError, ValueError):
-            awake = int(settings.get("standby_awake_sec", 10) or 10)
-        awake = max(2, min(60, awake))
+            awake = int(settings.get("standby_awake_sec", 30) or 30)
+        awake = max(2, min(300, awake))
         try:
             timeout = int(float(str(self.var_close_timeout.get()).strip().replace(",", ".")))
         except (tk.TclError, TypeError, ValueError):
@@ -4097,7 +4288,7 @@ class VoiceGamesApp:
             pass
 
     def _save_settings(self):
-        awake = self._parse_spin(self.var_awake_sec, "int", 2, 60, "Ждать команду после кодового слова")
+        awake = self._parse_spin(self.var_awake_sec, "int", 2, 300, "Ждать команду после кодового слова")
         if awake is None:
             return
         rate = self._parse_spin(self.var_tts_rate, "float", 0.8, 1.3, "Темп речи")
@@ -4653,6 +4844,8 @@ def run_self_test(app):
             and len(app.activity_tree.get_children()) == len(acts)
             and len(app.act_app_vars) == len(catalog)
             and app.var_act_title.get() == str((acts.get(editing) or {}).get("title") or editing)
+            and app.btn_add_custom_program is not None
+            and callable(getattr(app, "_open_add_program_dialog", None))
         )
     except Exception:  # noqa: BLE001
         activities_ok = False
@@ -4670,9 +4863,24 @@ def run_self_test(app):
             and bool(str(app.audio_hint_label.cget("text")).strip())
             and "mic_device" in (app.data.get("settings") or {})
             and "output_device" in (app.data.get("settings") or {})
+            and app.btn_check_mic is not None
         )
     except Exception:  # noqa: BLE001
         audio_ok = False
+    combo_wheel_ok = False
+    try:
+        before_mic = str(app.var_mic_device.get())
+        before_out = str(app.var_output_device.get())
+        app.mic_combo.event_generate("<MouseWheel>", delta=-120)
+        app.output_combo.event_generate("<MouseWheel>", delta=-120)
+        root.update_idletasks()
+        root.update()
+        combo_wheel_ok = (
+            str(app.var_mic_device.get()) == before_mic
+            and str(app.var_output_device.get()) == before_out
+        )
+    except Exception:  # noqa: BLE001
+        combo_wheel_ok = False
     all_ok = (
         theme_ok and combo_popdown_ok and parse_ok and button_ok
         and alias_add_ok and alias_dedup_ok and editor_ok
@@ -4680,7 +4888,7 @@ def run_self_test(app):
         and speech_gender_helpers_ok and gender_gui_ok
         and category_helpers_ok and category_gui_ok
         and volume_gui_ok and wake_hint_ok and autocheck_button_ok
-        and activities_ok and audio_ok
+        and activities_ok and audio_ok and combo_wheel_ok
     )
     user_voice_values = [value for value in voice_values if ":" in value]
     lines = [
@@ -4718,6 +4926,7 @@ def run_self_test(app):
         f"activities_ok={activities_ok}",
         f"activities={len(app._activities_map())}",
         f"audio_ok={audio_ok}",
+        f"combo_wheel_ok={combo_wheel_ok}",
         f"audio_mics={len(list(app.mic_combo.cget('values') or [])) - 1}",
         f"audio_outputs={len(list(app.output_combo.cget('values') or [])) - 1}",
     ]
