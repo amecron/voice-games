@@ -40,6 +40,7 @@ _default_voice = DEFAULT_VOICE
 _default_rate = DEFAULT_RATE
 _default_volume = DEFAULT_VOLUME
 _play_device_logged = False
+_output_device = None
 
 _CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 _EMOJI_RE = re.compile(
@@ -193,7 +194,6 @@ def _preload_imports():
         t0 = time.perf_counter()
         import numpy  # noqa: F401
         import scipy  # noqa: F401
-        import sounddevice  # noqa: F401
         import torch  # noqa: F401
 
         log(f"libraries preloaded in {time.perf_counter() - t0:.2f}s")
@@ -454,37 +454,75 @@ def _synthesize(model, text, voice, rate):
     return audio
 
 
-def _play_audio(samples, sample_rate):
+def _parse_output_device(raw):
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, float) and raw.is_integer():
+        return int(raw) if raw >= 0 else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return text
+
+
+def _play_audio(samples, sample_rate, device=None):
     global _play_device_logged
     import numpy as np
     import sounddevice as sd
 
+    if device is None:
+        device = _output_device
     if not _play_device_logged:
         _play_device_logged = True
         try:
-            device = sd.query_devices(kind="output")
-            log(f"output device: {device.get('name')} (default samplerate {device.get('default_samplerate')})")
+            info = sd.query_devices(device if device is not None else sd.default.device[1], "output")
+            log(f"output device: {info.get('name')} (default samplerate {info.get('default_samplerate')})")
         except Exception as exc:
             log(f"output device lookup failed: {exc}")
     try:
         sd.stop()
     except Exception:
         pass
+    attempts = [device] if device is not None else []
+    attempts.append(None)
+    last_error = None
+    for dev in attempts:
+        try:
+            sd.play(samples, sample_rate, device=dev, blocking=True)
+            return
+        except Exception as exc:
+            last_error = exc
+            where = f"device {dev!r}" if dev is not None else "default output"
+            log(f"playback at {sample_rate} Hz on {where} failed: {exc}")
     try:
-        sd.play(samples, sample_rate, blocking=True)
-        return
-    except Exception as exc:
-        first_error = exc
-        log(f"playback at {sample_rate} Hz failed: {exc}; retrying at device default rate")
-    info = sd.query_devices(kind="output")
-    target = int(round(float(info.get("default_samplerate") or 0)))
+        info = sd.query_devices(device if device is not None else sd.default.device[1], "output")
+    except Exception:
+        try:
+            info = sd.query_devices(kind="output")
+        except Exception:
+            info = None
+    target = int(round(float((info or {}).get("default_samplerate") or 0)))
     if target <= 0 or target == sample_rate or samples.size == 0:
-        raise RuntimeError(f"audio playback failed: {first_error}") from first_error
+        raise RuntimeError(f"audio playback failed: {last_error}") from last_error
     n_out = max(1, int(round(samples.size * target / float(sample_rate))))
     x_old = np.linspace(0.0, 1.0, num=samples.size, endpoint=False)
     x_new = np.linspace(0.0, 1.0, num=n_out, endpoint=False)
     resampled = np.interp(x_new, x_old, samples).astype(np.float32)
-    sd.play(resampled, target, blocking=True)
+    last_error = None
+    for dev in attempts:
+        try:
+            sd.play(resampled, target, device=dev, blocking=True)
+            return
+        except Exception as exc:
+            last_error = exc
+            where = f"device {dev!r}" if dev is not None else "default output"
+            log(f"resampled playback at {target} Hz on {where} failed: {exc}")
+    raise RuntimeError(f"audio playback failed: {last_error}") from last_error
 
 
 def _handle_say(req):
@@ -503,6 +541,7 @@ def _handle_say(req):
         return {"ok": False, "error": "voice must be a string"}
     rate = _parse_rate(req.get("rate"), _default_rate)
     volume = _parse_volume(req.get("volume"), _default_volume)
+    out_device = _parse_output_device(req.get("output_device")) if "output_device" in req else None
     text = _clean_text(text_raw)
     if not text:
         return {"ok": False, "error": "text is empty after cleaning"}
@@ -538,7 +577,7 @@ def _handle_say(req):
     duration = samples.size / float(SAMPLE_RATE)
     t_play = time.perf_counter()
     try:
-        _play_audio(samples, SAMPLE_RATE)
+        _play_audio(samples, SAMPLE_RATE, device=out_device)
     except Exception as exc:
         log("playback failed:\n" + traceback.format_exc())
         return {
@@ -612,8 +651,14 @@ def _handle_request(req):
 
 
 def main():
-    global _default_voice, _default_rate, _default_volume
+    global _default_voice, _default_rate, _default_volume, _output_device
     protocol = _init_stdio()
+    try:
+        # PortAudio/WASAPI инициализируем в главном потоке: иначе выбор устройства вывода
+        # (WASAPI) в фоновом потоке предзагрузки ломает воспроизведение в главном потоке.
+        import sounddevice  # noqa: F401
+    except Exception as exc:
+        log(f"sounddevice import failed: {exc}")
     raw_voice = (os.environ.get("TTS_VOICE") or "").strip().lower()
     if raw_voice and raw_voice in KNOWN_VOICES:
         _default_voice = raw_voice
@@ -623,6 +668,7 @@ def main():
         _default_voice = DEFAULT_VOICE
     _default_rate = _parse_rate(os.environ.get("TTS_RATE"), DEFAULT_RATE)
     _default_volume = _parse_volume(os.environ.get("TTS_VOLUME"), DEFAULT_VOLUME)
+    _output_device = _parse_output_device(os.environ.get("TTS_OUTPUT_DEVICE"))
     idle_sec = _read_idle_sec()
     log(
         f"started: engine={ENGINE} model={_configured_model_name()} voice={_default_voice} "

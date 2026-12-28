@@ -178,7 +178,13 @@ GUI_DEFAULT_SETTINGS = {
     "tts_volume": 1.0,
     "speech_gender": "auto",
     "close_timeout_sec": 5,
+    "mic_device": None,
+    "mic_device_name": "",
+    "output_device": None,
+    "output_device_name": "",
 }
+
+AUDIO_DEFAULT_LABEL = "По умолчанию (как в Windows)"
 
 TRANSLIT = {
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
@@ -677,6 +683,8 @@ class VoiceGamesApp:
         self.category_names = list(DEFAULT_CATEGORY_NAMES)
         self.category_vars = {}
         self.category_checks_frame = None
+        self.audio_mic_map = {AUDIO_DEFAULT_LABEL: (None, "")}
+        self.audio_out_map = {AUDIO_DEFAULT_LABEL: (None, "")}
         self.engine_label_to_val = {label: val for val, label in TTS_ENGINES}
         self.engine_val_to_label = {val: label for val, label in TTS_ENGINES}
         self.gender_label_to_val = {label: val for val, label in SPEECH_GENDERS}
@@ -1000,6 +1008,8 @@ class VoiceGamesApp:
         self.var_use_gigaam = tk.BooleanVar(value=True)
         self.var_use_llm = tk.BooleanVar(value=True)
         self.var_close_timeout = tk.StringVar(value="5")
+        self.var_mic_device = tk.StringVar(value=AUDIO_DEFAULT_LABEL)
+        self.var_output_device = tk.StringVar(value=AUDIO_DEFAULT_LABEL)
         for var in (
             self.var_tts_engine, self.var_tts_voice, self.var_speech_gender,
             self.var_tts_rate, self.var_tts_volume, self.var_voice_reply,
@@ -1745,6 +1755,7 @@ class VoiceGamesApp:
 
         self._build_standby_card(left_col)
         self._build_wake_card(left_col)
+        self._build_sound_card(left_col)
         self._build_voice_card(right_col)
         self._build_recognition_card(right_col)
 
@@ -1835,6 +1846,189 @@ class VoiceGamesApp:
                  "вместе с остальными — перезапуск прослушивания не нужен.",
             style="Muted.TLabel", wraplength=430, justify="left",
         ).pack(anchor="w", pady=(6, 0))
+
+    # ------------------------------------------------------------ звук: устройства
+
+    def _build_sound_card(self, parent):
+        card = self._settings_card(parent, "Звук: микрофон и наушники")
+        grid = ttk.Frame(card, style="Card.TFrame")
+        grid.pack(fill="x")
+        grid.columnconfigure(1, weight=1)
+        ttk.Label(grid, text="Микрофон", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 10), pady=4)
+        self.mic_combo = ttk.Combobox(
+            grid, textvariable=self.var_mic_device, values=[AUDIO_DEFAULT_LABEL], state="readonly", width=30,
+        )
+        self.mic_combo.grid(row=0, column=1, sticky="ew", pady=4)
+        self.mic_combo.bind("<<ComboboxSelected>>", self._on_audio_combo_selected)
+        ttk.Label(grid, text="Наушники / колонки", style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", padx=(0, 10), pady=4,
+        )
+        self.output_combo = ttk.Combobox(
+            grid, textvariable=self.var_output_device, values=[AUDIO_DEFAULT_LABEL], state="readonly", width=30,
+        )
+        self.output_combo.grid(row=1, column=1, sticky="ew", pady=4)
+        self.output_combo.bind("<<ComboboxSelected>>", self._on_audio_combo_selected)
+        row = ttk.Frame(card, style="Card.TFrame")
+        row.pack(fill="x", pady=(6, 0))
+        self.btn_refresh_audio = ttk.Button(
+            row, text="Обновить список устройств", command=self._refresh_audio_choices,
+        )
+        self.btn_refresh_audio.pack(side="left")
+        self.audio_hint_label = ttk.Label(card, text="", style="Card.TLabel", wraplength=430, justify="left")
+        self.audio_hint_label.pack(anchor="w", pady=(6, 0))
+        ttk.Label(
+            card,
+            text="Выбор действует только для этого приложения: команды слушаются с выбранного микрофона, "
+                 "а голосовые ответы звучат в выбранных наушниках или колонках. Настройки Windows, игр и "
+                 "Яндекс Музыки не меняются. Сохраняется сразу и применяется без перезапуска прослушивания.",
+            style="Muted.TLabel", wraplength=430, justify="left",
+        ).pack(anchor="w", pady=(6, 0))
+
+    def _audio_choice_list(self, items, kind, idx_value, name_value, devices_raw):
+        """Строит варианты списка устройств, сопоставление «метка → (номер, название)» и выбор."""
+        mapping = {AUDIO_DEFAULT_LABEL: (None, "")}
+        labels = [AUDIO_DEFAULT_LABEL]
+        used = {AUDIO_DEFAULT_LABEL}
+        wanted = re.sub(r"\s+", " ", str(name_value or "")).strip().lower()
+        chosen = AUDIO_DEFAULT_LABEL
+        for item in items:
+            base = str(item.get("name") or f"Устройство {item.get('index')}")
+            label = base
+            n = 2
+            while label in used:
+                label = f"{base} ({n})"
+                n += 1
+            used.add(label)
+            labels.append(label)
+            try:
+                idx = int(item["index"])
+            except (TypeError, ValueError):
+                idx = None
+            mapping[label] = (idx, base)
+            if wanted and chosen == AUDIO_DEFAULT_LABEL and re.sub(r"\s+", " ", base).strip().lower() == wanted:
+                chosen = label
+        if chosen == AUDIO_DEFAULT_LABEL and wanted:
+            for label, (_idx, base) in mapping.items():
+                if label == AUDIO_DEFAULT_LABEL:
+                    continue
+                norm = re.sub(r"\s+", " ", base).strip().lower()
+                if wanted in norm or norm in wanted:
+                    chosen = label
+                    break
+        if chosen == AUDIO_DEFAULT_LABEL and not wanted and idx_value not in (None, ""):
+            try:
+                want_idx = int(idx_value)
+            except (TypeError, ValueError):
+                want_idx = None
+            if want_idx is not None:
+                hit = None
+                for label, (idx, _base) in mapping.items():
+                    if label != AUDIO_DEFAULT_LABEL and idx == want_idx:
+                        hit = label
+                        break
+                if hit is None:
+                    for item in devices_raw or []:
+                        if item.get("kind") != kind:
+                            continue
+                        try:
+                            item_idx = int(item.get("index"))
+                        except (TypeError, ValueError):
+                            continue
+                        if item_idx != want_idx:
+                            continue
+                        base = f"{item.get('name')} ({item.get('hostapi')})"
+                        label = base
+                        n = 2
+                        while label in used:
+                            label = f"{base} ({n})"
+                            n += 1
+                        used.add(label)
+                        labels.append(label)
+                        mapping[label] = (want_idx, str(item.get("name") or base))
+                        hit = label
+                        break
+                if hit is not None:
+                    chosen = hit
+        missing = str(name_value or "").strip() if (wanted and chosen == AUDIO_DEFAULT_LABEL) else ""
+        return labels, mapping, chosen, missing
+
+    def _apply_audio_choices(self, settings=None):
+        settings = settings if isinstance(settings, dict) else (self.data.get("settings") or {})
+        inputs, outputs, devices, error = [], [], [], ""
+        if vg is None:
+            error = "voice_games.py не импортирован"
+        else:
+            try:
+                info = vg.list_audio_devices()
+                if info.get("ok"):
+                    inputs = info.get("inputs") or []
+                    outputs = info.get("outputs") or []
+                    devices = info.get("devices") or []
+                else:
+                    error = str(info.get("error") or "список устройств недоступен")
+            except Exception as exc:  # noqa: BLE001
+                error = str(exc)
+        prev_loading = getattr(self, "_loading_settings", False)
+        self._loading_settings = True
+        try:
+            if error:
+                self.audio_mic_map = {AUDIO_DEFAULT_LABEL: (None, "")}
+                self.audio_out_map = {AUDIO_DEFAULT_LABEL: (None, "")}
+                self.mic_combo.configure(values=[AUDIO_DEFAULT_LABEL])
+                self.output_combo.configure(values=[AUDIO_DEFAULT_LABEL])
+                self.var_mic_device.set(AUDIO_DEFAULT_LABEL)
+                self.var_output_device.set(AUDIO_DEFAULT_LABEL)
+                self.audio_hint_label.configure(text=f"Звуковые устройства недоступны: {error}")
+                return
+            mic_labels, self.audio_mic_map, mic_chosen, mic_missing = self._audio_choice_list(
+                inputs, "input", settings.get("mic_device"), settings.get("mic_device_name"), devices,
+            )
+            out_labels, self.audio_out_map, out_chosen, out_missing = self._audio_choice_list(
+                outputs, "output", settings.get("output_device"), settings.get("output_device_name"), devices,
+            )
+            self.mic_combo.configure(values=mic_labels)
+            self.output_combo.configure(values=out_labels)
+            self.var_mic_device.set(mic_chosen)
+            self.var_output_device.set(out_chosen)
+            self._update_audio_hint(mic_missing, out_missing)
+        finally:
+            self._loading_settings = prev_loading
+
+    def _load_audio_settings_into_form(self):
+        self._apply_audio_choices(self.data.get("settings") or {})
+
+    def _update_audio_hint(self, mic_missing="", out_missing=""):
+        notes = []
+        if mic_missing:
+            notes.append(f"Сохранённый микрофон «{mic_missing}» не найден — используется системный.")
+        if out_missing:
+            notes.append(f"Сохранённое устройство вывода «{out_missing}» не найдено — звук идёт на системное.")
+        if not notes:
+            mic = str(self.var_mic_device.get())
+            out = str(self.var_output_device.get())
+            mic_txt = "как в Windows" if mic == AUDIO_DEFAULT_LABEL else mic
+            out_txt = "как в Windows" if out == AUDIO_DEFAULT_LABEL else out
+            notes.append(f"Сейчас: микрофон — {mic_txt}; вывод — {out_txt}.")
+        try:
+            self.audio_hint_label.configure(text=" ".join(notes))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_audio_combo_selected(self, _event=None):
+        if getattr(self, "_loading_settings", True):
+            return
+        self._update_audio_hint()
+        self._on_setting_changed()
+        self._set_status("Сохраняю выбор звукового устройства…")
+
+    def _refresh_audio_choices(self):
+        self._apply_audio_choices(self._current_settings_snapshot())
+        self._set_status("Список звуковых устройств обновлён")
+
+    def _selected_output_device_index(self):
+        label = str(self.var_output_device.get())
+        idx, _name = self.audio_out_map.get(label, (None, ""))
+        return idx
 
     def _build_voice_card(self, parent):
         card = self._settings_card(parent, "Голос")
@@ -1955,6 +2149,17 @@ class VoiceGamesApp:
         if not isinstance(ignored, list):
             ignored = []
         merged["ignored_keys"] = [str(k) for k in ignored if str(k).strip()]
+        for key in ("mic_device", "output_device"):
+            val = merged.get(key)
+            if isinstance(val, bool) or val in (None, ""):
+                merged[key] = None
+            else:
+                try:
+                    merged[key] = int(val)
+                except (TypeError, ValueError):
+                    merged[key] = None
+        for key in ("mic_device_name", "output_device_name"):
+            merged[key] = str(merged.get(key) or "").strip()
         games = data.get("games")
         if not isinstance(games, dict):
             games = {}
@@ -3700,6 +3905,7 @@ class VoiceGamesApp:
         self.var_use_llm.set(bool(settings.get("use_llm", True)))
         timeout = int(self._num(settings.get("close_timeout_sec", 5), 5))
         self.var_close_timeout.set(str(min(30, max(1, timeout))))
+        self._load_audio_settings_into_form()
 
     def _on_wake_enter(self, _event=None):
         self._add_wake_word()
@@ -3799,6 +4005,10 @@ class VoiceGamesApp:
         except (tk.TclError, TypeError, ValueError):
             timeout = int(settings.get("close_timeout_sec", 5) or 5)
         timeout = max(1, min(30, timeout))
+        mic_label = str(self.var_mic_device.get())
+        mic_idx, mic_name = self.audio_mic_map.get(mic_label, (None, ""))
+        out_label = str(self.var_output_device.get())
+        out_idx, out_name = self.audio_out_map.get(out_label, (None, ""))
         return {
             "standby_mode": bool(self.var_standby_mode.get()),
             "standby_wake_on_command": bool(self.var_standby_wake.get()),
@@ -3816,6 +4026,10 @@ class VoiceGamesApp:
             "use_gigaam": bool(self.var_use_gigaam.get()),
             "use_llm": bool(self.var_use_llm.get()),
             "close_timeout_sec": timeout,
+            "mic_device": mic_idx,
+            "mic_device_name": str(mic_name or ""),
+            "output_device": out_idx,
+            "output_device_name": str(out_name or ""),
         }
 
     def _needs_listener_restart(self, old_settings, new_settings):
@@ -3852,6 +4066,12 @@ class VoiceGamesApp:
                 status = "Тембр/склонение сохранены"
             elif old.get("tts_volume") != values.get("tts_volume"):
                 status = f"Громкость сохранена: {int(round(float(values['tts_volume']) * 100))}%"
+            elif (old.get("mic_device") != values.get("mic_device")
+                  or old.get("mic_device_name") != values.get("mic_device_name")):
+                status = "Микрофон сохранён: " + (values.get("mic_device_name") or "по умолчанию")
+            elif (old.get("output_device") != values.get("output_device")
+                  or old.get("output_device_name") != values.get("output_device_name")):
+                status = "Звук сохранён: вывод — " + (values.get("output_device_name") or "по умолчанию")
             else:
                 status = "Настройки сохранены автоматически"
             self._set_status(status)
@@ -3960,6 +4180,10 @@ class VoiceGamesApp:
         self._set_voice_hint(busy_status)
         self._set_status(busy_status)
         events = self.events
+        out_index = self._selected_output_device_index()
+        worker_env = os.environ.copy()
+        if out_index is not None:
+            worker_env["TTS_OUTPUT_DEVICE"] = str(out_index)
 
         def worker():
             proc = None
@@ -3976,6 +4200,7 @@ class VoiceGamesApp:
                     errors="replace",
                     bufsize=1,
                     creationflags=CREATE_NO_WINDOW if IS_WINDOWS else 0,
+                    env=worker_env,
                 )
                 self.tts_proc = proc
                 lines = queue.Queue()
@@ -3991,6 +4216,8 @@ class VoiceGamesApp:
 
                 threading.Thread(target=read_stdout, name="tts-check-reader", daemon=True).start()
                 payload = {"cmd": "say", "text": text, "voice": voice, "rate": rate, "volume": volume}
+                if out_index is not None:
+                    payload["output_device"] = out_index
                 proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
                 proc.stdin.flush()
                 try:
@@ -4429,6 +4656,23 @@ def run_self_test(app):
         )
     except Exception:  # noqa: BLE001
         activities_ok = False
+    audio_ok = False
+    try:
+        mic_values = list(app.mic_combo.cget("values") or [])
+        out_values = list(app.output_combo.cget("values") or [])
+        audio_ok = (
+            AUDIO_DEFAULT_LABEL in mic_values
+            and AUDIO_DEFAULT_LABEL in out_values
+            and str(app.var_mic_device.get()) in mic_values
+            and str(app.var_output_device.get()) in out_values
+            and AUDIO_DEFAULT_LABEL in app.audio_mic_map
+            and AUDIO_DEFAULT_LABEL in app.audio_out_map
+            and bool(str(app.audio_hint_label.cget("text")).strip())
+            and "mic_device" in (app.data.get("settings") or {})
+            and "output_device" in (app.data.get("settings") or {})
+        )
+    except Exception:  # noqa: BLE001
+        audio_ok = False
     all_ok = (
         theme_ok and combo_popdown_ok and parse_ok and button_ok
         and alias_add_ok and alias_dedup_ok and editor_ok
@@ -4436,7 +4680,7 @@ def run_self_test(app):
         and speech_gender_helpers_ok and gender_gui_ok
         and category_helpers_ok and category_gui_ok
         and volume_gui_ok and wake_hint_ok and autocheck_button_ok
-        and activities_ok
+        and activities_ok and audio_ok
     )
     user_voice_values = [value for value in voice_values if ":" in value]
     lines = [
@@ -4473,6 +4717,9 @@ def run_self_test(app):
         f"autocheck_button_ok={autocheck_button_ok}",
         f"activities_ok={activities_ok}",
         f"activities={len(app._activities_map())}",
+        f"audio_ok={audio_ok}",
+        f"audio_mics={len(list(app.mic_combo.cget('values') or [])) - 1}",
+        f"audio_outputs={len(list(app.output_combo.cget('values') or [])) - 1}",
     ]
     for line in lines:
         _stdout(line)

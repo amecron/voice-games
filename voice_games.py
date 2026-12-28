@@ -57,6 +57,9 @@ DEFAULT_SETTINGS = {
     "wake_words": ["джарвис"],
     "require_wake_word": False,
     "mic_device": None,
+    "mic_device_name": "",
+    "output_device": None,
+    "output_device_name": "",
     "voice_reply": True,
     "use_grammar": False,
     "close_timeout_sec": 5,
@@ -101,6 +104,225 @@ def clamp_tts_volume(value, default=TTS_VOLUME_DEFAULT):
     if vol != vol or vol in (float("inf"), float("-inf")):
         return default
     return max(TTS_VOLUME_MIN, min(TTS_VOLUME_MAX, vol))
+
+
+# ----------------------------------------------------------------------------
+# Звуковые устройства: выбор микрофона и устройства вывода (наушники/колонки)
+# ----------------------------------------------------------------------------
+
+AUDIO_HOSTAPI_PREFERENCE = ("Windows WASAPI", "Windows DirectSound", "MME", "Windows WDM-KS")
+
+
+def _audio_norm_name(name):
+    return re.sub(r"\s+", " ", str(name or "")).strip().lower()
+
+
+def list_audio_devices():
+    """Микрофоны (inputs) и устройства вывода (outputs) для выбора в настройках.
+
+    Возвращает {"ok": True, "inputs": [...], "outputs": [...], "devices": [...]}
+    или {"ok": False, "error": "..."} — тогда списки пустые.
+    Запись: index (номер для sounddevice), name, hostapi, is_default, channels, kind.
+    В inputs/outputs попадают устройства предпочтительного API (Windows WASAPI,
+    иначе DirectSound/MME) без дублей — те же названия, что в настройках Windows.
+    """
+    empty = {"ok": False, "error": "", "inputs": [], "outputs": [], "devices": []}
+    try:
+        import sounddevice as sd
+    except Exception as exc:  # noqa: BLE001
+        return dict(empty, error=f"sounddevice недоступен: {exc}")
+    try:
+        raw_devices = list(sd.query_devices())
+        hostapis = list(sd.query_hostapis())
+        default_dev = sd.default.device
+        try:
+            default_in = default_dev[0]
+            default_out = default_dev[1]
+        except Exception:  # noqa: BLE001
+            default_in = default_out = default_dev
+    except Exception as exc:  # noqa: BLE001
+        return dict(empty, error=f"Не удалось получить список устройств: {exc}")
+
+    def hostapi_name(api_index):
+        try:
+            return str((hostapis[int(api_index)] or {}).get("name") or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def default_name(dev_index, kind):
+        if dev_index is None:
+            return ""
+        try:
+            info = sd.query_devices(int(dev_index), kind)
+            return _audio_norm_name(info.get("name"))
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def build_entries(kind):
+        key = "max_input_channels" if kind == "input" else "max_output_channels"
+        entries = []
+        for idx, dev in enumerate(raw_devices):
+            try:
+                channels = int(dev.get(key) or 0)
+            except Exception:  # noqa: BLE001
+                channels = 0
+            if channels <= 0:
+                continue
+            name = str(dev.get("name") or f"Устройство {idx}").strip()
+            entries.append({
+                "index": int(idx),
+                "name": name,
+                "hostapi": hostapi_name(dev.get("hostapi", -1)),
+                "channels": channels,
+                "samplerate": float(dev.get("default_samplerate") or 0),
+                "is_default": False,
+                "kind": kind,
+            })
+        return entries
+
+    def preferred(entries, kind):
+        picked = []
+        for api in AUDIO_HOSTAPI_PREFERENCE:
+            api_items = [e for e in entries if e["hostapi"] == api]
+            if api_items:
+                picked = api_items
+                break
+        if not picked:
+            picked = entries
+        seen = set()
+        out = []
+        for item in picked:
+            norm = _audio_norm_name(item["name"])
+            if norm in seen:
+                continue
+            seen.add(norm)
+            out.append(dict(item))
+        dname = default_name(default_in if kind == "input" else default_out, kind)
+        for item in out:
+            item["is_default"] = bool(dname) and _audio_norm_name(item["name"]) == dname
+        return out
+
+    raw_inputs = build_entries("input")
+    raw_outputs = build_entries("output")
+    return {
+        "ok": True,
+        "error": "",
+        "inputs": preferred(raw_inputs, "input"),
+        "outputs": preferred(raw_outputs, "output"),
+        "devices": raw_inputs + raw_outputs,
+    }
+
+
+def _audio_device_channels(index, kind):
+    try:
+        import sounddevice as sd
+        info = sd.query_devices(int(index))
+    except Exception:  # noqa: BLE001
+        return 0
+    key = "max_input_channels" if kind == "input" else "max_output_channels"
+    try:
+        return int(info.get(key) or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def resolve_audio_device(index_value, name_value, kind="input"):
+    """Номер устройства sounddevice по настройкам (название важнее номера).
+
+    None — использовать системное устройство по умолчанию.
+    """
+    info = list_audio_devices()
+    if not info.get("ok"):
+        return None
+    items = info.get("inputs" if kind == "input" else "outputs") or []
+    wanted = _audio_norm_name(name_value)
+    if wanted:
+        for item in items:
+            if _audio_norm_name(item.get("name")) == wanted:
+                return int(item["index"])
+        for item in items:
+            norm = _audio_norm_name(item.get("name"))
+            if wanted in norm or norm in wanted:
+                return int(item["index"])
+        for item in info.get("devices") or []:
+            if item.get("kind") == kind and _audio_norm_name(item.get("name")) == wanted:
+                return int(item["index"])
+        return None
+    if index_value is None or index_value == "" or isinstance(index_value, bool):
+        return None
+    try:
+        idx = int(index_value)
+    except (TypeError, ValueError):
+        return None
+    return idx if _audio_device_channels(idx, kind) > 0 else None
+
+
+def resolve_input_device(settings):
+    s = settings if isinstance(settings, dict) else {}
+    return resolve_audio_device(s.get("mic_device"), s.get("mic_device_name"), "input")
+
+
+def resolve_output_device(settings):
+    s = settings if isinstance(settings, dict) else {}
+    return resolve_audio_device(s.get("output_device"), s.get("output_device_name"), "output")
+
+
+def describe_audio_device(index, kind="input"):
+    """Название устройства по номеру (или «по умолчанию»)."""
+    if index is None:
+        return "по умолчанию"
+    try:
+        import sounddevice as sd
+        info = sd.query_devices(int(index), kind)
+        return str(info.get("name") or f"устройство {index}")
+    except Exception:  # noqa: BLE001
+        return f"устройство {index}"
+
+
+def _play_wav_on_device(path, device=None):
+    """Проигрывает WAV через sounddevice на выбранном устройстве (при сбое — на системном).
+
+    Если устройство не принимает частоту WAV (WASAPI не ресемплирует), аудио
+    пересчитывается под частоту устройства.
+    """
+    import numpy as np
+    import sounddevice as sd
+    with wave.open(str(path), "rb") as wf:
+        channels = wf.getnchannels()
+        width = wf.getsampwidth()
+        rate = wf.getframerate()
+        frames = wf.readframes(wf.getnframes())
+    if width != 2:
+        raise RuntimeError(f"неподдерживаемый формат WAV: {width * 8} бит")
+    data = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    sig = data.reshape(-1, channels) if channels > 1 else data.reshape(-1, 1)
+    attempts = [device, None] if device is not None else [None]
+    last_error = None
+    for dev in attempts:
+        try:
+            payload = sig[:, 0] if channels == 1 else sig
+            sd.play(payload, rate, device=dev, blocking=True)
+            return
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+        try:
+            info = sd.query_devices(dev if dev is not None else sd.default.device[1], "output")
+            target = int(round(float(info.get("default_samplerate") or 0)))
+        except Exception:  # noqa: BLE001
+            target = 0
+        if target and target != rate and sig.size:
+            n_out = max(1, int(round(sig.shape[0] * target / float(rate))))
+            x_old = np.linspace(0.0, 1.0, num=sig.shape[0], endpoint=False)
+            x_new = np.linspace(0.0, 1.0, num=n_out, endpoint=False)
+            cols = [np.interp(x_new, x_old, sig[:, ch]).astype(np.float32) for ch in range(sig.shape[1])]
+            resampled = cols[0] if sig.shape[1] == 1 else np.stack(cols, axis=1)
+            try:
+                sd.play(resampled, target, device=dev, blocking=True)
+                return
+            except Exception as exc2:  # noqa: BLE001
+                last_error = exc2
+        log(f"Не удалось проиграть WAV на устройстве {dev if dev is not None else 'по умолчанию'}: {last_error}")
+    raise RuntimeError(f"не удалось воспроизвести звук: {last_error}")
 
 # ----------------------------------------------------------------------------
 # Служебные функции
@@ -4501,6 +4723,11 @@ class CommandProcessor:
             self.data["apps"] = fresh_apps
         self._refresh_lookup()
         _apply_volume_to_speaker(self.speaker, self.settings.get("tts_volume", 1.0))
+        try:
+            out_device = resolve_output_device(self.settings)
+            _apply_output_device_to_speaker(self.speaker, out_device)
+        except Exception as exc:  # noqa: BLE001
+            log(f"Не удалось применить устройство вывода: {exc}")
         wake = ", ".join(str(w) for w in (self.settings.get("wake_words") or []) if str(w).strip()) or "нет"
         log(f"games.json перечитан: игр {len(self.games)}, кодовые слова: {wake}, громкость {int(round(float(self.settings.get('tts_volume', 1.0) or 0) * 100))}%")
         return True
@@ -6119,10 +6346,11 @@ class CommandProcessor:
 
 
 class Speaker:
-    def __init__(self, enabled=True, rate=1, volume=1.0):
+    def __init__(self, enabled=True, rate=1, volume=1.0, output_device=None):
         self.enabled = enabled and IS_WINDOWS
         self.rate = rate
         self.volume = clamp_tts_volume(volume)
+        self.output_device = output_device
         self.lock = threading.Lock()
 
     def say(self, text):
@@ -6130,6 +6358,9 @@ class Speaker:
             return
         clean = re.sub(r"[«»\"]", "", str(text)).replace("'", "''")
         sapi_volume = int(round(clamp_tts_volume(self.volume) * 100))
+        if self.output_device is not None:
+            self._say_to_output_device(clean, sapi_volume)
+            return
         script = (
             "Add-Type -AssemblyName System.Speech; "
             "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
@@ -6149,6 +6380,38 @@ class Speaker:
             except Exception as exc:  # noqa: BLE001
                 log(f"Озвучка недоступна: {exc}")
 
+    def _say_to_output_device(self, clean, sapi_volume):
+        """SAPI-голос в выбранные наушники/колонки: синтез в WAV + проигрывание через sounddevice."""
+        tmp = Path(tempfile.gettempdir()) / f"vg_sapi_{os.getpid()}_{int(time.time() * 1000)}.wav"
+        path_sql = str(tmp).replace("'", "''")
+        script = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            "try { $s.SelectVoice('Microsoft Irina Desktop') } catch {}; "
+            f"$s.Rate = {int(self.rate)}; $s.Volume = {max(0, min(100, sapi_volume))}; "
+            f"$s.SetOutputToWaveFile('{path_sql}'); $s.Speak('{clean}'); $s.Dispose()"
+        )
+        encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+        with self.lock:
+            try:
+                proc = subprocess.Popen(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                     "-EncodedCommand", encoded],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                proc.wait(timeout=25)
+                if tmp.is_file() and tmp.stat().st_size > 44:
+                    _play_wav_on_device(tmp, self.output_device)
+            except Exception as exc:  # noqa: BLE001
+                log(f"Озвучка недоступна: {exc}")
+            finally:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+
 
 # ----------------------------------------------------------------------------
 # Локальный нейроголос (Silero через tts_worker.py) с откатом на SAPI
@@ -6156,14 +6419,15 @@ class Speaker:
 
 
 class LocalTtsClient:
-    """Клиент воркера tts_worker.py: синтез + проигрывание на устройстве по умолчанию."""
+    """Клиент воркера tts_worker.py: синтез + проигрывание на выбранном устройстве вывода."""
 
     def __init__(self, voice="baya", rate=1.0, volume=1.0, idle_unload_sec=600, timeout=90.0, log_func=None,
                  worker_script="tts_worker.py", python_exe=None, engine_label="Silero TTS",
-                 log_name="tts_worker.log"):
+                 log_name="tts_worker.log", output_device=None):
         self.voice = (voice or "").strip()
         self.rate = float(rate or 1.0)
         self.volume = clamp_tts_volume(volume)
+        self.output_device = output_device
         self.idle_unload_sec = int(idle_unload_sec or 600)
         self.timeout = float(timeout)
         self.log = log_func or log
@@ -6272,6 +6536,8 @@ class LocalTtsClient:
                            "volume": clamp_tts_volume(self.volume)}
                 if self.voice:
                     payload["voice"] = self.voice
+                if self.output_device is not None:
+                    payload["output_device"] = self.output_device
                 resp = self._request(payload, self.timeout)
             except Exception as exc:  # noqa: BLE001
                 self.log(f"TTS недоступен: {exc}")
@@ -6364,6 +6630,23 @@ def _apply_volume_to_speaker(speaker, volume):
         if target is not None and hasattr(target, "volume"):
             try:
                 target.volume = vol
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _apply_output_device_to_speaker(speaker, device):
+    """Меняет устройство вывода уже созданного спикера (горячее применение настроек)."""
+    if speaker is None:
+        return
+    targets = []
+    if hasattr(speaker, "primary") or hasattr(speaker, "fallback"):
+        targets.extend([getattr(speaker, "primary", None), getattr(speaker, "fallback", None)])
+    else:
+        targets.append(speaker)
+    for target in targets:
+        if target is not None and hasattr(target, "output_device"):
+            try:
+                target.output_device = device
             except Exception:  # noqa: BLE001
                 pass
 
@@ -6633,6 +6916,8 @@ class VoiceListener:
         self.device_name = "?"
         self.last_partial = ""
         self.utterance = bytearray()
+        settings = getattr(processor, "settings", None) or {}
+        self._mic_setting_key = (settings.get("mic_device"), settings.get("mic_device_name"))
 
     def _new_recognizer(self):
         return make_recognizer(self.model, self.KaldiRecognizer, self.model, self.grammar_json)
@@ -6676,6 +6961,43 @@ class VoiceListener:
         except Exception:
             pass
 
+    def _switch_input_device(self, new_device):
+        """Переоткрывает поток записи на другом микрофоне (при сбое возвращает прежний)."""
+        old_device = self.device
+        old_stream, self.stream = self.stream, None
+        if old_stream is not None:
+            try:
+                old_stream.stop()
+                old_stream.close()
+            except Exception:
+                pass
+        self.device = new_device
+        try:
+            self.open()
+        except Exception as exc:  # noqa: BLE001
+            log(f"Микрофон: не удалось открыть «{describe_audio_device(new_device, 'input')}»: {exc}")
+            self.device = old_device
+            try:
+                self.open()
+            except Exception as exc2:  # noqa: BLE001
+                log(f"Микрофон: не удалось вернуть прежнее устройство: {exc2}")
+                raise
+            return False
+        self.utterance.clear()
+        log(f"Микрофон: теперь слушаю «{self.device_name}»")
+        return True
+
+    def _maybe_switch_microphone(self):
+        settings = getattr(self.processor, "settings", None) or {}
+        key = (settings.get("mic_device"), settings.get("mic_device_name"))
+        if key == self._mic_setting_key:
+            return False
+        self._mic_setting_key = key
+        wanted = resolve_input_device(settings)
+        if wanted == self.device:
+            return False
+        return self._switch_input_device(wanted)
+
     def _reset_after_speech(self, seconds=0.35):
         reset = getattr(self.recognizer, "Reset", None)
         if callable(reset):
@@ -6707,14 +7029,19 @@ class VoiceListener:
         max_utterance = 16000 * 2 * 30
         try:
             while not self.processor.stop_requested:
-                if self.processor.reload_if_changed() and self.processor.settings.get("use_grammar", True):
-                    grammar = filter_grammar(
-                        build_grammar(self.processor.games, self.processor.settings,
-                                      self.processor.activities), self.model,
-                    )
-                    if grammar != self.grammar_json:
-                        self.grammar_json = grammar
-                        self.recognizer = self._new_recognizer()
+                if self.processor.reload_if_changed():
+                    if self.processor.settings.get("use_grammar", True):
+                        grammar = filter_grammar(
+                            build_grammar(self.processor.games, self.processor.settings,
+                                          self.processor.activities), self.model,
+                        )
+                        if grammar != self.grammar_json:
+                            self.grammar_json = grammar
+                            self.recognizer = self._new_recognizer()
+                    try:
+                        self._maybe_switch_microphone()
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"Микрофон: ошибка смены устройства: {exc}")
                 data, _overflow = self.stream.read(blocksize)
                 raw = bytes(data)
                 if self.need_resample:
@@ -6899,7 +7226,7 @@ def learn_phrase(data, max_seconds=8.0, device=None):
     """Записывает одну фразу с микрофона и возвращает распознанное название игры."""
     settings = data.get("settings") or {}
     if device is None:
-        device = settings.get("mic_device")
+        device = resolve_input_device(settings)
     try:
         import sounddevice as sd
     except Exception as exc:  # noqa: BLE001
@@ -7028,6 +7355,9 @@ def run_voice_mode(processor, model, KaldiRecognizer, device, debug):
     print("=" * 64)
     print(f"Голосовое управление играми запущено. Игр в списке: {len(processor.games)} (установлено {installed}).")
     print(f"Микрофон: {listener.device_name}")
+    out_device = resolve_output_device(processor.settings)
+    if out_device is not None:
+        print(f"Вывод звука: {describe_audio_device(out_device, 'output')}")
     if getattr(processor, "gigaam", None) is not None:
         print(f"Распознавание: Vosk + {processor.gigaam.describe()}")
     else:
@@ -7112,7 +7442,9 @@ def make_speaker(settings, args):
     if engine in ("off", "none", "нет"):
         return None
     volume = clamp_tts_volume(settings.get("tts_volume", 1.0))
-    sapi = Speaker(enabled=True, rate=settings.get("speech_rate", 1), volume=volume)
+    output_device = resolve_output_device(settings)
+    sapi = Speaker(enabled=True, rate=settings.get("speech_rate", 1), volume=volume,
+                   output_device=output_device)
     if engine == "sapi":
         return sapi
     voice = str(settings.get("tts_voice", "baya") or "baya").strip()
@@ -7131,7 +7463,7 @@ def make_speaker(settings, args):
                 voice=canonical, rate=rate, volume=volume, idle_unload_sec=idle_sec, log_func=log,
                 worker_script="clone_tts_worker.py", python_exe=CLONE_VENV_PYTHON,
                 engine_label="Нейроголос (клон XTTS/Piper)", log_name="tts_clone_worker.log",
-                timeout=150.0,
+                timeout=150.0, output_device=output_device,
             )
             if local.start():
                 log(f"Голос: {local.describe()}")
@@ -7152,6 +7484,7 @@ def make_speaker(settings, args):
             idle_unload_sec=idle_sec,
             log_func=log,
             engine_label="Silero TTS",
+            output_device=output_device,
         )
         if local.start():
             log(f"Голос: {local.describe()}")
@@ -7169,7 +7502,7 @@ def record_voice_sample(path, seconds=12.0, device=None):
     if device is None:
         try:
             settings = (load_games_file(create=True) or {}).get("settings") or {}
-            device = settings.get("mic_device")
+            device = resolve_input_device(settings)
         except Exception:
             device = None
     try:
@@ -7283,8 +7616,25 @@ def main(argv=None):
         return 0 if learn_result.get("ok") else 1
 
     if args.list_devices:
-        import sounddevice as sd
-        print(sd.query_devices())
+        info = list_audio_devices()
+        if not info.get("ok"):
+            print(info.get("error") or "Не удалось получить список устройств.")
+            return 1
+
+        def print_group(title, items):
+            print(title)
+            for item in items:
+                mark = " *" if item.get("is_default") else ""
+                print(f"  [{item['index']}] {item['name']} — {item['hostapi']}{mark}")
+
+        print_group("Микрофоны (вход):", info["inputs"])
+        print_group("Наушники / колонки (выход):", info["outputs"])
+        data_now = load_games_file(create=False) or {}
+        s_now = data_now.get("settings") or {}
+        mic_now = s_now.get("mic_device_name") or s_now.get("mic_device") or "по умолчанию"
+        out_now = s_now.get("output_device_name") or s_now.get("output_device") or "по умолчанию"
+        print(f"В games.json: микрофон — {mic_now}, вывод — {out_now}.")
+        print("(* — системное устройство по умолчанию; выбор — в окне «Настройки и запуск» → «Звук»)")
         return 0
 
     session_files_snapshot = snapshot_session_files()
@@ -7303,7 +7653,7 @@ def main(argv=None):
         return 0
 
     need_voice = not (args.cmd or args.text or args.wav)
-    device = args.device if args.device is not None else settings.get("mic_device")
+    device = args.device if args.device is not None else resolve_input_device(settings)
     standby_was = settings.get("standby_mode", True)
     if args.no_standby:
         settings["standby_mode"] = False
